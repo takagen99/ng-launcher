@@ -105,8 +105,13 @@ void video_lspc_write(uint32_t a, uint16_t v)
     switch (a & 0xE) {
     case 0x0: ng->vram_addr = v; break;
     case 0x2:
-        if (ng->vram_addr == watch_vram)
-            port_log("VRAM[%04x]=%04x PC=%06x frame %llu line %d\n", ng->vram_addr, v, m68k_get_reg(NULL, M68K_REG_PPC), (unsigned long long)ng->frame, ng->vpos);
+        if (ng->vram_addr == watch_vram) {
+            /* STUDIO: with the stack's top longs, to see the callers */
+            uint32_t sp = m68k_get_reg(NULL, M68K_REG_A7);
+            port_log("VRAM[%04x]=%04x PC=%06x frame %llu line %d stack %08x %08x %08x %08x\n", ng->vram_addr, v,
+                     m68k_get_reg(NULL, M68K_REG_PPC), (unsigned long long)ng->frame, ng->vpos,
+                     bus_read32(sp), bus_read32(sp + 4), bus_read32(sp + 8), bus_read32(sp + 12));
+        }
         ng->vram[ng->vram_addr] = v;
         ng->vram_addr = (uint16_t)((ng->vram_addr & 0x8000) | ((ng->vram_addr + ng->vram_mod) & 0x7FFF));
         break;
