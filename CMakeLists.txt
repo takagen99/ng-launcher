@@ -69,10 +69,11 @@ target_compile_options(imgui PRIVATE -w)
 add_executable(neogeo-launcher
   src/main.c src/bus68k.c src/hle_bios.c src/video.c src/disc.c src/cart.c src/cart_prot.c src/sound.cpp
   src/recomp_rt.c src/savestate.c src/gui.cpp src/settings.cpp src/neoui.cpp src/controls_ui.cpp src/present.cpp
-  src/platform.c third_party/neogeorecomp/src/cpu.c)
+  src/platform.c third_party/neogeorecomp/src/cpu.c
+  src/studio/mod_apply.c src/widescreen.c src/games/kof98.c src/games/kof94.c src/music.c src/hd.c)   # STUDIO: --mod, widescreen, MP3 music
 target_compile_definitions(neogeo-launcher PRIVATE NGL_VERSION="${NGL_VERSION}")
 find_package(OpenGL REQUIRED)
-target_include_directories(neogeo-launcher PRIVATE src src/rt third_party/librashader ${CMAKE_SOURCE_DIR}/third_party/libchdr/deps/miniz-3.1.2 third_party/neogeorecomp/include ${SDL2_INCLUDE_DIRS} ${CMAKE_SOURCE_DIR}/third_party/chips/chips)
+target_include_directories(neogeo-launcher PRIVATE src src/studio src/rt third_party/dr_libs third_party/librashader ${CMAKE_SOURCE_DIR}/third_party/libchdr/deps/miniz-3.1.2 third_party/neogeorecomp/include ${SDL2_INCLUDE_DIRS} ${CMAKE_SOURCE_DIR}/third_party/chips/chips)
 if(WIN32)
   # no console window; UTF-8 code page and icon from the resource file; runtime DLLs of MinGW linked in
   target_sources(neogeo-launcher PRIVATE packaging/windows/neogeo-launcher.rc)
@@ -121,3 +122,21 @@ install(DIRECTORY third_party/neogeorecomp/include/ DESTINATION ${NGL_SHARE}/thi
 if(EXISTS ${CMAKE_SOURCE_DIR}/build/deps/librashader/librashader.so)
   install(FILES build/deps/librashader/librashader.so DESTINATION lib/neogeo-launcher)
 endif()
+
+# --- KOF Studio: asset browser and editor on the same core (interpreter only, no translation) ------------
+add_executable(kof-studio
+  src/studio/app.cpp src/studio/gui.cpp src/studio/cli.c src/studio/core.c src/studio/assets.c
+  src/studio/soundlab.c src/studio/mod.c src/studio/trace.c src/studio/kof98.c src/studio/arttemplate.c src/studio/portraits.c src/settings.cpp src/music.c src/hd.c
+  src/bus68k.c src/hle_bios.c src/video.c src/disc.c src/cart.c src/cart_prot.c src/sound.cpp
+  src/recomp_rt.c src/savestate.c src/platform.c third_party/neogeorecomp/src/cpu.c src/widescreen.c src/games/kof98.c src/games/kof94.c)
+target_include_directories(kof-studio PRIVATE src src/studio src/rt third_party/dr_libs third_party/librashader
+  ${CMAKE_SOURCE_DIR}/third_party/libchdr/deps/miniz-3.1.2 third_party/neogeorecomp/include ${SDL2_INCLUDE_DIRS}
+  ${CMAKE_SOURCE_DIR}/third_party/chips/chips)
+if(WIN32)
+  target_link_libraries(kof-studio PRIVATE musashi ymfm chdr-static miniz imgui OpenGL::GL ${NGL_SDL2_IMPLIB} winmm comdlg32)
+  target_link_options(kof-studio PRIVATE -static)    # console kept: command line actions print there
+else()
+  target_link_libraries(kof-studio PRIVATE musashi ymfm chdr-static miniz imgui OpenGL::GL ${CMAKE_DL_LIBS} ${SDL2_LIBRARIES} m)
+endif()
+target_compile_options(kof-studio PRIVATE -Wall -Wno-unused-function)
+set_target_properties(kof-studio PROPERTIES ENABLE_EXPORTS ON)

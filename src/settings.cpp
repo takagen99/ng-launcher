@@ -172,6 +172,9 @@ Settings load_settings()
         else if (k == "smooth") s.smooth = i != 0;
         else if (k == "volume") s.volume = std::clamp(i, 0, 100);
         else if (k == "frame_rate") s.frame_rate = std::clamp(i, 0, 2);
+        else if (k == "widescreen") s.widescreen = std::clamp(i, 0, 3);
+        else if (k == "deflicker") s.deflicker = i != 0;
+        else if (k == "shadow") s.shadow = std::clamp(i, 0, 3);
         else if (k == "shader_dir") s.shader_dir = v;
         else if (k == "shader_on") s.shader_on = i != 0;
         else if (k == "shader") s.shader = v;
@@ -192,6 +195,8 @@ void save_settings(const Settings &s)
              s.scale, s.fullscreen, s.region, s.scale_mode, s.aspect, s.smooth, s.volume, s.shader_on, s.text_size);
     t += buf;
     t += "frame_rate=" + std::to_string(s.frame_rate) + "\n";
+    t += "widescreen=" + std::to_string(s.widescreen) + "\n";   /* STUDIO */
+    t += "deflicker=" + std::to_string(s.deflicker ? 1 : 0) + "\nshadow=" + std::to_string(s.shadow) + "\n";
     t += "mvs=" + std::to_string(s.mvs ? 1 : 0) + "\nfree_play=" + std::to_string(s.free_play ? 1 : 0) + "\n";
     for (int p = 0; p < 2; p++) {
         t += "p" + std::to_string(p + 1) + ".keys=" + join_ints(s.input.key[p], NGI_COUNT) + "\n";

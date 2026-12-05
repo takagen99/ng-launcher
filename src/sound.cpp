@@ -74,6 +74,7 @@ extern "C" void sound_reset_z80(void)
 
 extern "C" void sound_write_cmd(uint8_t cmd)
 {
+    cmd = music_command(cmd);   /* STUDIO: MP3 music replacement (music.c) */
     ng->sound_cmd = cmd;
     snd_stat_cmd++;
     if (ng->trace) port_log("snd cmd %02x (frame %llu line %d)\n", cmd, (unsigned long long)ng->frame, ng->vpos);
@@ -111,10 +112,17 @@ static uint8_t io_read(uint8_t port, uint16_t addr)
     return 0;
 }
 
+/* STUDIO: observer for YM2610 register writes (part 0 = port A, 1 = port B); NULL in the launcher */
+extern "C" { void (*ngl_ym_write_hook)(int part, uint8_t reg, uint8_t val) = nullptr; }
+static uint8_t ym_latch[2];
+
 static void io_write(uint8_t port, uint8_t v)
 {
     switch (port) {
-    case 0x04: case 0x05: case 0x06: case 0x07: ym->write(port & 3, v); snd_stat_ymw++; break;
+    case 0x04: case 0x05: case 0x06: case 0x07:
+        if (!(port & 1)) ym_latch[(port >> 1) & 1] = v;
+        else if (ngl_ym_write_hook) ngl_ym_write_hook((port >> 1) & 1, ym_latch[(port >> 1) & 1], v);
+        ym->write(port & 3, v); snd_stat_ymw++; break;
     case 0x0C: ng->sound_reply = v; break;
     }
 }
@@ -230,6 +238,7 @@ extern "C" int sound_fetch(int16_t *out, int max_frames)
         ring_r = (ring_r + 2) % out_ring.size();
         n++;
     }
+    music_mix(out, n);          /* STUDIO: a replacement track, if one plays */
     return n;
 }
 

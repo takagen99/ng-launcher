@@ -154,29 +154,85 @@ static inline int fix_pixel(const uint8_t *tile, int x, int y)
     return (x & 1) ? v >> 4 : v & 15;
 }
 
+/* ---------- widescreen (STUDIO, after neogeorecomp's video.c, MIT) ------------------------------------- */
+int ngl_screen_w = SCREEN_W;
+int (*ngl_extend)(const uint16_t *vram, int screen_w, NglExtraSprite *out, int max);
+int16_t  ngl_slot_dx[384];
+/* STUDIO: flicker to transparency. Games show some objects every other frame so a CRT blends them (shadows,
+   some projectiles). Per pixel, the palette on top in the last frames is kept: a pixel that goes A-B-A is a
+   flickering object and is shown as the mix of the two frames; pixels of the shadow palette darken instead. */
+int      ngl_deflicker = 1;
+int      ngl_shadow_palette = -1;        /* set by a game module (KOF98: $FE), -1 none */
+int      ngl_shadow_strength = 50;       /* percent of black under a shadow */
+static uint16_t own_h1[MAX_SCREEN_W * SCREEN_H], own_h2[MAX_SCREEN_W * SCREEN_H];
+static uint32_t raw_h1[MAX_SCREEN_W * SCREEN_H];
+static int hist_w;
+
+static inline uint32_t mix50(uint32_t a, uint32_t b)
+{
+    return 0xFF000000u | (((a & 0xFEFEFE) >> 1) + ((b & 0xFEFEFE) >> 1));
+}
+static inline uint32_t darken(uint32_t c, int pct)
+{
+    uint32_t r = (c >> 16) & 255, g = (c >> 8) & 255, b = c & 255;
+    r = r * (100 - pct) / 100; g = g * (100 - pct) / 100; b = b * (100 - pct) / 100;
+    return 0xFF000000u | r << 16 | g << 8 | b;
+}
+uint8_t  ngl_slot_hide[384];
+uint32_t ngl_fix_spread;
+
+/* copies of sprite columns asked for this frame, grouped by the sprite they copy */
+#define MAX_EXTRA 256
+static NglExtraSprite extra[MAX_EXTRA];
+static int extra_at[MAX_SPRITES + 1];
+
+static void collect_extra(void)
+{
+    NglExtraSprite got[MAX_EXTRA];
+    ngl_hd.active = false;
+    if (ngl_frame_hook) ngl_frame_hook(ng->vram, ngl_screen_w);
+    memset(ngl_slot_dx, 0, sizeof ngl_slot_dx);
+    memset(ngl_slot_hide, 0, sizeof ngl_slot_hide);
+    ngl_fix_spread = 0;
+    int n = ngl_extend && ngl_screen_w > SCREEN_W ? ngl_extend(ng->vram, ngl_screen_w, got, MAX_EXTRA) : 0;
+    if (n > MAX_EXTRA) n = MAX_EXTRA;
+    int count[MAX_SPRITES + 1] = { 0 };
+    for (int i = 0; i < n; i++) if (got[i].slot < MAX_SPRITES) count[got[i].slot + 1]++;
+    extra_at[0] = 0;
+    for (int k = 1; k <= MAX_SPRITES; k++) extra_at[k] = extra_at[k - 1] + count[k];
+    int fill[MAX_SPRITES];
+    memcpy(fill, extra_at, sizeof fill);
+    for (int i = 0; i < n; i++) if (got[i].slot < MAX_SPRITES) extra[fill[got[i].slot]++] = got[i];
+}
+
 /* ---------- line renderer ----------------------------------------------- */
 void video_render_line(int vpos, uint32_t *fb)
 {
+    const int W = ngl_screen_w, margin = (W - SCREEN_W) / 2;
     const uint16_t *pal = ng->pal[ng->pal_bank];
     uint32_t back = color_lut[pal[0xFFF]];
-    for (int x = 0; x < SCREEN_W; x++) fb[x] = back;
+    if (vpos == FIRST_VIS_LINE) collect_extra();
+    for (int x = 0; x < W; x++) fb[x] = back;
     if (!ng->video_enable) return;
+    static uint16_t own[512];                 /* palette of the top sprite pixel, $FFFF none, $FFFE fix */
+    for (int x = 0; x < W; x++) own[x] = 0xFFFF;
 
-    /* 16-bit line buffer with palette index (0 = empty), 512 wide because of overflow */
-    static uint16_t line[512];
+    /* 16-bit line buffer with palette index (0 = empty), indexed by screen column, 512 wide because sprite X
+       wraps at 512: the left margin shows the X values just below 512 */
+    static uint16_t line[512], lslot[512];  /* lslot: the sprite slot of each pixel (HD pictures) */
     memset(line, 0, sizeof line);
 
     if (!ng->spr_disable) {
         const uint16_t *vram = ng->vram;
         int y = 0, rows = 0, zoom_y = 0xFF, x = 0, zoom_x = 0xF;
-        int drawn = 0;
+        int drawn = 0, max_per_line = MAX_PER_LINE * W / SCREEN_W;   /* more background columns when wider */
         uint8_t anim = ng->anim_counter;
         uint32_t crom_tiles = ng->crom_size / 128, crom_mask = 1;
         while (crom_mask < crom_tiles) crom_mask <<= 1;
         crom_mask--;
         bool anim_off = ng->lspc_mode & 0x08;
 
-        for (int n = 1; n < MAX_SPRITES && drawn < MAX_PER_LINE; n++) {
+        for (int n = 1; n < MAX_SPRITES && drawn < max_per_line; n++) {
             uint16_t scb2 = vram[0x8000 + n], scb3 = vram[0x8200 + n], scb4 = vram[0x8400 + n];
             if (scb3 & 0x40) {
                 x = (x + zoom_x + 1) & 0x1FF;
@@ -203,6 +259,8 @@ void video_render_line(int vpos, uint32_t *fb)
                 if (sline >= rows * 16) continue;
                 if (invert) zline ^= 0xFF;
             }
+            if (ngl_slot_hide[n]) continue;          /* a widescreen module hid it (counts as not drawn) */
+            if (ngl_hd.active && n >= ngl_hd.slot0 && n <= ngl_hd.slot1) continue;   /* an HD picture replaces it */
             drawn++;
             uint8_t zy = ng->zoomy[zoom_y << 8 | zline];
             int tile_row = zy >> 4, pix_row = zy & 0xF;
@@ -226,19 +284,29 @@ void video_render_line(int vpos, uint32_t *fb)
             }
             if (attr & 2) pix_row ^= 0xF;
             uint16_t pbase = (uint16_t)((attr >> 8) << 4);
-            bool hflip = attr & 1;
-            int ox = x;
-            for (int k = 0; k < 16; k++) {
-                int sx = hflip ? 15 - k : k;
-                if (!hzoom_mask[zoom_x][k]) continue;
-                int c = spr_pixel(td, sx, pix_row);
-                int px = ox & 0x1FF;
-                if (c) line[px] = (uint16_t)(pbase | c) | 0x8000;
-                ox++;
+            /* the sprite itself, then the copies a widescreen module asked for (same line of the same tiles) */
+            for (int e = -1; e < (margin > 0 ? extra_at[n + 1] - extra_at[n] : 0); e++) {
+                const NglExtraSprite *cp = e < 0 ? NULL : &extra[extra_at[n] + e];
+                bool hflip = (attr & 1) ^ (cp ? cp->flip : 0);
+                int ox = ((cp ? cp->x : x + ngl_slot_dx[n]) + margin) & 0x1FF;
+                if (cp && cp->art) {             /* margin art, drawn through palette RAM so it fades along */
+                    const uint8_t *a = cp->art + (sline & 0x1FF) * 16;
+                    uint16_t ab = (uint16_t)((cp->pal & 0xFF) << 4);
+                    for (int k = 0; k < 16; k++, ox++) if (a[k]) { line[ox & 0x1FF] = (uint16_t)(ab | a[k]) | 0x8000; lslot[ox & 0x1FF] = (uint16_t)n; }
+                    continue;
+                }
+                for (int k = 0; k < 16; k++) {
+                    int sx = hflip ? 15 - k : k;
+                    if (!hzoom_mask[zoom_x][k]) continue;
+                    int c = spr_pixel(td, sx, pix_row);
+                    if (c && cp && cp->colour) c = cp->colour;
+                    if (c) { line[ox & 0x1FF] = (uint16_t)(pbase | c) | 0x8000; lslot[ox & 0x1FF] = (uint16_t)n; }
+                    ox++;
+                }
             }
         }
-        for (int i = 0; i < SCREEN_W; i++)
-            if (line[i]) fb[i] = color_lut[pal[line[i] & 0xFFF]];
+        for (int i = 0; i < W; i++)
+            if (line[i]) { fb[i] = color_lut[pal[line[i] & 0xFFF]]; own[i] = (uint16_t)((line[i] & 0xFFF) >> 4); }
     }
 
     if (!ng->fix_disable) {
@@ -258,7 +326,11 @@ void video_render_line(int vpos, uint32_t *fb)
             }
         }
         uint32_t fmask = (ng->sys == SYS_AES && ng->fix_size ? ng->fix_size : 0x20000) - 1;
-        for (int col = 0; col < 40; col++) {
+        uint32_t *fr = fb + margin;           /* the fix layer covers only the hardware width */
+        /* games blank columns 0 and 39, which CRTs hid in the overscan; with margins they would be bars down the
+           picture. A solid row at either edge (a band, not text) carries on through the margin instead. */
+        int first = margin > 0 ? 1 : 0, last = margin > 0 ? 39 : 40;
+        for (int col = first; col < last; col++) {
             uint16_t e = ng->vram[0x7000 + col * 32 + row];
             uint32_t code = e & 0xFFF;
             if (banked) {
@@ -267,13 +339,47 @@ void video_render_line(int vpos, uint32_t *fb)
             }
             const uint8_t *td = &ng->fix[(code * 32) & fmask];
             const uint16_t *pp = &pal[(e >> 12) << 4];
+            bool solid = true;
+            /* spread rows (e.g. the credits): the left half goes to the left edge, the right half to the right */
+            bool spread = margin > 0 && (ngl_fix_spread >> row & 1);
+            int cx = col * 8 + (spread ? (col < 20 ? -margin : margin) : 0);
             for (int k = 0; k < 8; k++) {
                 int c = fix_pixel(td, k, py);
-                if (c) fb[col * 8 + k] = color_lut[pp[c]];
+                if (c) { fr[cx + k] = color_lut[pp[c]]; if (cx + k + margin >= 0 && cx + k + margin < W) own[cx + k + margin] = 0xFFFE; }
+                else solid = false;
+            }
+            if (margin > 0 && solid && !spread && (col == first || col == last - 1)) {
+                int from = col == first ? -margin : (col + 1) * 8, to = col == first ? col * 8 : SCREEN_W + margin;
+                for (int xx = from; xx < to; xx++) fr[xx] = color_lut[pp[fix_pixel(td, xx & 7, py)]];
             }
         }
     }
 
+    int L = vpos - FIRST_VIS_LINE;
+    /* HD picture: mark what lies above it (the fix layer, sprites after its slots) */
+    if (ngl_hd.active && L >= ngl_hd.y && L < ngl_hd.y + ngl_hd.h && L >= 0 && L < SCREEN_H)
+        for (int x = ngl_hd.x; x < ngl_hd.x + ngl_hd.w; x++)
+            if (x >= 0 && x < W) ngl_hd_mask[L * W + x] = own[x] == 0xFFFE || (own[x] < 0x100 && lslot[x] > ngl_hd.slot1);
+
+    /* flicker to transparency (see above) */
+    if (ngl_deflicker && L >= 0 && L < SCREEN_H) {
+        if (hist_w != W) {                    /* new width: no history yet */
+            memset(own_h1, 0xFF, sizeof own_h1); memset(own_h2, 0xFF, sizeof own_h2); hist_w = W;
+        }
+        uint16_t *h1 = own_h1 + L * W, *h2 = own_h2 + L * W;
+        uint32_t *r1 = raw_h1 + L * W;
+        for (int x = 0; x < W; x++) {
+            uint16_t o0 = own[x], o1 = h1[x], o2 = h2[x];
+            uint32_t cur = fb[x];
+            if (o0 == o2 && o1 != o0 && (o0 < 0x100 || o1 < 0x100)) {
+                if ((int)o0 == ngl_shadow_palette) fb[x] = darken(r1[x], ngl_shadow_strength);
+                else if ((int)o1 == ngl_shadow_palette) fb[x] = darken(cur, ngl_shadow_strength);
+                else fb[x] = mix50(cur, r1[x]);
+            }
+            h2[x] = o1; h1[x] = o0; r1[x] = cur;
+        }
+    }
+
     if (ng->shadow)
-        for (int x = 0; x < SCREEN_W; x++) fb[x] = (fb[x] >> 1 & 0x7F7F7F) | 0xFF000000u;
+        for (int x = 0; x < W; x++) fb[x] = (fb[x] >> 1 & 0x7F7F7F) | 0xFF000000u;
 }

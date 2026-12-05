@@ -31,6 +31,9 @@ static int classify(const char *name, int *num)
         if (dot[-1] == '1' && t == 's') { *num = 1; return K_S; }
         if (dot[-1] == '1' && t == 'm') { *num = 1; return K_M; }
     }
+    /* STUDIO: ".bin" sets with a letter between the kind and the number, e.g. kof98h "242-mg1.bin" */
+    if (dot - name >= 4 && dot[-4] == '-' && dot[-1] == '1' && strcasecmp(dot, ".bin") == 0 &&
+        tolower((unsigned char)dot[-3]) == 'm') { *num = 1; return K_M; }
     char ext[16]; int n = 0;
     for (const char *p = dot + 1; *p && n < 15; p++) ext[n++] = (char)tolower((unsigned char)*p);
     ext[n] = 0;
@@ -147,10 +150,17 @@ const char *cart_title(const char *set, const char **year, const char **maker)
 
 /* Library view: cheap check whether a ZIP is a Neo Geo cartridge set (central directory only, nothing is
  * unpacked): known MAME layout, or at least one P-ROM and one C-ROM file. BIOS archives are rejected. */
+/* STUDIO: file name of a path with '/' or '\' separators (Windows paths from the command line) */
+static const char *path_base(const char *p)
+{
+    const char *b = p;
+    for (const char *q = p; *q; q++) if (*q == '/' || *q == '\\') b = q + 1;
+    return b;
+}
+
 bool cart_probe(const char *zip_path)
 {
-    const char *base = strrchr(zip_path, '/');
-    base = base ? base + 1 : zip_path;
+    const char *base = path_base(zip_path);
     char set[64]; snprintf(set, sizeof set, "%s", base);
     char *dot = strrchr(set, '.'); if (dot) *dot = 0;
     if (!strcasecmp(set, "neogeo") || !strcasecmp(set, "neocdz") || !strcasecmp(set, "aes")) return false;
@@ -194,7 +204,7 @@ bool cart_load(const char *zip_path)
     qsort(pt, (size_t)np, sizeof *pt, cmp_part);
 
     char set[64]; {
-        const char *b = strrchr(zip_path, '/'); b = b ? b + 1 : zip_path;
+        const char *b = path_base(zip_path);
         snprintf(set, sizeof set, "%s", b);
         char *dot = strrchr(set, '.'); if (dot) *dot = 0;
     }

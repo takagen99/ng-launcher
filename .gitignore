@@ -15,3 +15,14 @@ __pycache__/
 *.rom
 *.zip
 *.lo
+
+# studio: local packages, logs, mods and anything extracted from ROMs
+dist/
+*.log
+*.ppm
+*.kofmod
+studio-out/
+# your own art (HD pictures, painted margins): local only, never committed
+assets/*/hd/
+assets/*/bg_*.png
+music/

@@ -201,8 +201,10 @@ uint16_t bus_read16(uint32_t a)
     if (a >= 0x400000 && a < 0x800000) return ng->pal[ng->pal_bank][(a >> 1) & 0xFFF];
     if ((a >> 16) == 0x3C) return video_lspc_read(a);
     if (ngl_mvs && a >= 0xD00000 && a < 0xE00000) return rd16(&ngl_sram[a & 0xFFFF]);
-    if (ng->sys == SYS_AES && a >= 0xC00000) return 0xFFFF;
+    /* STUDIO: the BIOS data tables before the cartridge's "no BIOS" answer, as in bus_read8: games read the
+       |sine| table at $C04000 with word reads (KOF98's China stage swell was a square wave without it) */
     if (a >= 0xC00000 && a < 0xC80000) return ng->have_bios ? rd16(&ng->bios[a & 0x7FFFF]) : 0;
+    if (ng->sys == SYS_AES && a >= 0xC00000) return 0xFFFF;
     if (a >= 0xE00000 && a < 0xF00000 && ng->upload_area == 0)
         return rd16(&ng->spr[(ng->spr_bank & 3) * 0x100000 + (a & 0xFFFFF)]);
     return (uint16_t)(bus_read8(a) << 8 | bus_read8(a + 1));
@@ -241,9 +243,11 @@ uint32_t bus_read32(uint32_t a) { return (uint32_t)bus_read16(a) << 16 | bus_rea
 void bus_write32(uint32_t a, uint32_t v) { bus_write16(a, v >> 16); bus_write16(a + 2, (uint16_t)v); }
 
 /* ---------- Musashi-Callbacks ------------------------------------------ */
-unsigned int m68k_read_memory_8(unsigned int a)  { return bus_read8(a); }
-unsigned int m68k_read_memory_16(unsigned int a) { return bus_read16(a); }
-unsigned int m68k_read_memory_32(unsigned int a) { return bus_read32(a); }
+/* STUDIO: observer of CPU reads (fetches included: Musashi does not tell them apart here) */
+void (*ngl_read_hook)(uint32_t a, int size);
+unsigned int m68k_read_memory_8(unsigned int a)  { if (ngl_read_hook) ngl_read_hook(a, 1); return bus_read8(a); }
+unsigned int m68k_read_memory_16(unsigned int a) { if (ngl_read_hook) ngl_read_hook(a, 2); return bus_read16(a); }
+unsigned int m68k_read_memory_32(unsigned int a) { if (ngl_read_hook) ngl_read_hook(a, 4); return bus_read32(a); }
 extern int ngl_verify;
 void ngl_verify_write(uint32_t a, int size, uint32_t v);
 extern uint8_t ngl_code_page[32];

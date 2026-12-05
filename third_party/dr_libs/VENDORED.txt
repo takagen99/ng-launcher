@@ -1,0 +1,2 @@
+dr_mp3.h from https://github.com/mackron/dr_libs at dfbebc36e7a17a0f9511798c1bd77d96f0e74413 (v0.7.5),
+public domain or MIT-0 (see the end of the file). Used by src/music.c (MP3 music replacement).

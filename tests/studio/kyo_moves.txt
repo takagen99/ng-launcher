@@ -1,0 +1,75 @@
+# KOF Studio: practice mode, P1 Kyo does one move every 120 frames (P1 faces right).
+# Menu part from kof98recomp tests/modes/practice.txt.
+2300 start
+2400 down
+2412 down
+2424 down
+2436 down
+2448 down
+2500 a
+2590 a
+2635 p2a
+2680 a
+2725 p2a
+2770 a
+2815 p2a
+2860 a
+2905 p2a
+2950 a
+2995 p2a
+3040 a
+3085 p2a
+3130 a
+3175 p2a
+3220 a
+3265 p2a
+3310 a
+3355 p2a
+3400 a
+3445 p2a
+3490 a
+3535 p2a
+3580 a
+3625 p2a
+3670 a
+3715 p2a
+3760 a
+3805 p2a
+3850 a
+3895 p2a
+# 4200 stand A
+4200-4205 a
+# 4320 stand B
+4320-4325 b
+# 4440 stand C
+4440-4445 c
+# 4560 stand D
+4560-4565 d
+# 4680 crouch B
+4680-4688 down
+4682-4687 down+b
+# 4800 qcf+A 108 Shiki Yami Barai
+4800-4803 down
+4804-4807 down+right
+4808-4813 right+a
+# 4920 f,d,df+A 100 Shiki Oniyaki
+4920-4923 right
+4924-4927 down
+4928-4933 down+right+a
+# 5040 qcb+B R.E.D. Kick
+5040-5043 down
+5044-5047 down+left
+5048-5053 left+b
+# 5160 qcf+B 75 Shiki Kai
+5160-5163 down
+5164-5167 down+right
+5168-5173 right+b
+# 5280 qcb+A 910 Shiki Nue Tsumi
+5280-5283 down
+5284-5287 down+left
+5288-5293 left+a
+# 5400 qcf+A 114 Shiki Aragami
+5400-5403 down
+5404-5407 down+right
+5408-5413 right+a
+# end 5520

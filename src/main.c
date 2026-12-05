@@ -75,7 +75,7 @@ void port_log(const char *fmt, ...)
     va_end(ap);
 }
 
-static uint32_t framebuf[SCREEN_W * SCREEN_H];
+static uint32_t framebuf[MAX_SCREEN_W * SCREEN_H];   /* STUDIO: ngl_screen_w wide */
 
 /* ---------- automation (tests) ------------------------------------------ */
 typedef struct { uint64_t frame; char path[256]; } Shot;
@@ -89,8 +89,8 @@ static void save_ppm(const char *path)
 {
     FILE *f = fopen(path, "wb");
     if (!f) return;
-    fprintf(f, "P6\n%d %d\n255\n", SCREEN_W, SCREEN_H);
-    for (int i = 0; i < SCREEN_W * SCREEN_H; i++) {
+    fprintf(f, "P6\n%d %d\n255\n", ngl_screen_w, SCREEN_H);
+    for (int i = 0; i < ngl_screen_w * SCREEN_H; i++) {
         uint8_t px[3] = { (uint8_t)(framebuf[i] >> 16), (uint8_t)(framebuf[i] >> 8), (uint8_t)framebuf[i] };
         fwrite(px, 1, 3, f);
     }
@@ -260,7 +260,7 @@ static void run_frame(void)
         }
         sound_run_line();
         if (line >= FIRST_VIS_LINE && line < FIRST_VIS_LINE + SCREEN_H)
-            video_render_line(line, &framebuf[(line - FIRST_VIS_LINE) * SCREEN_W]);
+            video_render_line(line, &framebuf[(line - FIRST_VIS_LINE) * ngl_screen_w]);
     }
     video_end_frame();
     hle_frame();
@@ -360,7 +360,7 @@ void present_toggle_fullscreen(void);
 int  present_frame(const uint32_t *fb, int w, int h);
 int  present_volume(void);
 void present_close(void);
-void present_game_settings(const char *game_path, int *region, int dip[10], int count[2], int *mvs, int *free_play);
+void present_game_settings(const char *game_path, int *region, int dip[10], int count[2], int *mvs, int *free_play, int *wide);
 int  present_state_slot(void);
 void present_state_slot_step(int d);
 void present_state_done(int action, bool ok, const char *msg);
@@ -376,10 +376,10 @@ int main(int argc, char **argv)
     if (argc == 1 || (argc == 2 && !strcmp(argv[1], "--gui"))) return gui_main(argv[0]);
     if (argc == 2 && !strcmp(argv[1], "--version")) { printf("Neo Geo Launcher %s\n", NGL_VERSION); return 0; }
     bool fullscreen = false;
-    int region_cli = 0, mvs_cli = -1, free_play_cli = -1;
+    int region_cli = 0, mvs_cli = -1, free_play_cli = -1, width_cli = -1;
     const char *disc = NULL, *lo = NULL, *bios = NULL, *recomp_lib = NULL, *profile_path = NULL;
     bool force_interp = false, print_id = false, print_dips = false, auto_recomp = true;
-    const char *extract_dir = NULL, *learn_dir = NULL, *export_neo = NULL;
+    const char *extract_dir = NULL, *learn_dir = NULL, *export_neo = NULL, *mod_path = NULL;
     int scale = 3;
     long headless = 0;
     const char *wav = NULL;
@@ -442,6 +442,11 @@ int main(int argc, char **argv)
             if (c) { dumps[ndumps].frame = strtoull(s2, NULL, 10); snprintf(dumps[ndumps].path, 256, "%s", c + 1); ndumps++; }
         }
         else if (!strcmp(argv[i], "--press") && i + 1 < argc) parse_press(argv[++i]);
+        else if (!strcmp(argv[i], "--mod") && i + 1 < argc) mod_path = argv[++i];   /* STUDIO: KOF Studio mod */
+        else if (!strcmp(argv[i], "--widescreen")) width_cli = widescreen_width_setting(2);    /* STUDIO */
+        else if (!strcmp(argv[i], "--width") && i + 1 < argc) width_cli = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--4x3")) width_cli = SCREEN_W;
+        else if (!strcmp(argv[i], "--wide-experimental")) { extern bool ngl_wide_experimental; ngl_wide_experimental = true; }
         else disc = argv[i];
     }
     if (!disc) {
@@ -450,8 +455,9 @@ int main(int argc, char **argv)
     }
     if (!headless && !print_id && !print_dips && !extract_dir && !profile_path) {
         /* windowed play: region and soft DIPs from the launcher settings (settings.h), unless given here */
-        int reg, dip[10], cnt[2], mvs, free_play;
-        present_game_settings(disc, &reg, dip, cnt, &mvs, &free_play);
+        int reg, dip[10], cnt[2], mvs, free_play, wide;
+        present_game_settings(disc, &reg, dip, cnt, &mvs, &free_play, &wide);
+        if (width_cli < 0) width_cli = widescreen_width_setting(wide);
         if (!region_cli) ng->region = reg;
         if (mvs_cli < 0) mvs_cli = mvs;
         if (free_play_cli < 0) free_play_cli = free_play;
@@ -463,6 +469,18 @@ int main(int argc, char **argv)
     bool cart = dl > 4 && !strcasecmp(disc + dl - 4, ".zip");
     if (cart) {                                   /* cartridge set (AES/MVS game, home or arcade mode) */
         if (!cart_load(disc)) { fprintf(stderr, "could not load cartridge set\n"); return 1; }
+        if (mod_path) {   /* STUDIO: edits from KOF Studio on top of the set */
+            extern bool mod_apply_file(const char *path, char *err, size_t errn);
+            char msg[256];
+            uint8_t *p0 = malloc(ng->prom_size);
+            if (p0) memcpy(p0, ng->prom, ng->prom_size);
+            if (!mod_apply_file(mod_path, msg, sizeof msg)) { fprintf(stderr, "mod: %s\n", msg); free(p0); return 1; }
+            port_log("mod: %s\n", msg);
+            /* the cached translation was made from the unedited program: an edited P-ROM runs interpreted */
+            if (p0 && memcmp(p0, ng->prom, ng->prom_size)) { force_interp = true; auto_recomp = false; port_log("mod: P-ROM changed - interpreter mode\n"); }
+            free(p0);
+            memcpy(ng->ram, ng->prom, ng->prom_size < 0x100000 ? ng->prom_size : 0x100000);
+        }
         ngl_mvs = mvs_cli > 0;
         if (free_play_cli >= 0) ngl_free_play = free_play_cli != 0;
         if (ngl_mvs) ngl_master_clock = MASTER_CLOCK_MVS;   /* 59.19 Hz, YM2610 at 8 MHz */
@@ -494,6 +512,10 @@ int main(int argc, char **argv)
             return 0;
         }
         extern int ngl_cart; ngl_cart = 1;
+        /* STUDIO: widescreen patches the program, so the cached translation does not fit: interpreter */
+        if (width_cli > SCREEN_W && widescreen_setup(ngl_game_name, width_cli)) { force_interp = true; auto_recomp = false; }
+        game_features_setup(ngl_game_name);
+        music_setup(ngl_game_name);
     } else {
     if (!disc_open(disc)) { fprintf(stderr, "could not read disc\n"); return 1; }
     if (print_id) { printf("%08x\n", disc_id()); return 0; }
@@ -817,7 +839,10 @@ int main(int argc, char **argv)
             }
         }
 
-        int act = present_frame(framebuf, SCREEN_W, SCREEN_H);
+        int hw_, hh_;            /* STUDIO: an HD picture on the screen: hand over the larger frame */
+        const uint32_t *hdf = hd_compose(framebuf, ngl_screen_w, SCREEN_H, &hw_, &hh_);
+        ngl_present_scale = hdf ? HD_SCALE : 1;
+        int act = hdf ? present_frame(hdf, hw_, hh_) : present_frame(framebuf, ngl_screen_w, SCREEN_H);
         if (act == 3 || act == 4) state_action = act;
         if (state_action) {
             const char *path = state_slot_path(present_state_slot());

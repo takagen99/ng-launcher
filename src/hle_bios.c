@@ -1095,8 +1095,10 @@ static void break_check(unsigned pc)
 
 void hle_break_check(unsigned int pc) { if (nbrk) { if (nbrk < 0) break_init(); if (nbrk) break_check(pc); } }
 
+void (*ngl_pc_hook)(unsigned int pc);   /* STUDIO: observer of every executed instruction (interpreter) */
 void hle_instr_hook(unsigned int pc)
 {
+    if (ngl_pc_hook) ngl_pc_hook(pc);
     if (pctrace) { if (pctrace < 0) pctrace = getenv("NGL_PCTRACE") != NULL; if (pctrace) pcring[pcpos++ & 63] = pc; }
     if (pctrace > 0) {   /* diagnostics: first place where the stack drops below $100000 */
         static int sp_reported;

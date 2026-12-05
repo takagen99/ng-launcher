@@ -1,0 +1,17 @@
+# KOF Studio: KOF94 - title, Team Play, the default team and order, a fight from about frame 3200.
+1900 start
+2100 a
+2190 a
+2280 a
+2370 a
+2460 a
+2550 a
+2640 a
+2730 a
+2820 a
+2910 a
+3000 a
+3090 a
+3180 a
+3270 a
+3360 a

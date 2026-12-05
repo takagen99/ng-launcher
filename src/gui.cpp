@@ -799,6 +799,17 @@ void game_options_page(const std::string &path)
             }));
         if (path == g_job_path) rows.push_back(neoui::action("CANCEL TRANSLATION", []() { cancel_job(); ui.say("CANCELLED"); }));
         rows.push_back(neoui::action("PLAY IN INTERPRETER", [path]() { play(path, true); }, "reference mode without translated code"));
+        /* STUDIO: the editor for this set (sprites, characters, sounds, palettes, mods), next to this program */
+        {
+            std::string studio = plat_exe_dir() + std::string("/kof-studio") + (plat_exe_path()[0] && strstr(plat_exe_path(), ".exe") ? ".exe" : "");
+            size_t pl = path.size();
+            if (pl > 4 && strcasecmp(path.c_str() + pl - 4, ".zip") == 0 && ngl::file_exists(studio))
+                rows.push_back(neoui::action("OPEN IN KOF STUDIO", [path, studio]() {
+                    const char *argv[] = { studio.c_str(), path.c_str(), nullptr };
+                    plat_proc *p = plat_spawn(argv, nullptr, PLAT_DETACH);
+                    if (p) { plat_free(p); ui.say("KOF STUDIO STARTED"); } else ui.say("COULD NOT START KOF STUDIO");
+                }, "sprites, characters, sounds, palettes and mods of this set"));
+        }
         rows.push_back(neoui::header("INFO"));
         Row st = neoui::info("STATUS", status_text(g.status));
         st.value_col = status_col(g.status);

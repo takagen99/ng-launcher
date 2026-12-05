@@ -37,6 +37,9 @@ struct Settings {
     int aspect = ASPECT_4_3;
     bool smooth = false;          /* bilinear filter when no shader is active */
     int volume = 100;             /* percent */
+    int widescreen = 2;           /* STUDIO: 0 off, 1 400, 2 16:9 (424), 3 480 pixels (widescreen.c) */
+    bool deflicker = true;        /* STUDIO: objects shown every other frame become transparent (video.c) */
+    int shadow = 1;               /* STUDIO: shadow darkness 0 25 %, 1 50 %, 2 75 %, 3 100 % */
     int frame_rate = 1;           /* 0 original (59.60 Hz, for VRR), 1 60 Hz with vsync, 2 auto (experimental) */
     std::string shader_dir;       /* optional own preset folder ("MY PRESETS"); the bundled ones are always listed */
     bool shader_on = false;

@@ -134,6 +134,41 @@ int      ngl_irq_vector(int level);
 #define  IRQ_VBLANK 1   /* Level */
 #define  IRQ_TIMER  (ng->sys == SYS_AES ? 2 : 3)   /* cartridge: level 2 (autovector $68), CD: level 3 ($64) */
 
+/* --- widescreen (STUDIO, after kof98recomp) ---------------------------------
+ * The picture is ngl_screen_w wide: SCREEN_W plus equal margins, which show what the hardware would draw just
+ * off screen (sprite X wraps at 512). Only games with a widescreen module (widescreen.c) use it: they patch the
+ * program so stages are drawn into the margins, and can ask for copies of sprite columns to fill the margins of
+ * screens drawn for 320 pixels. */
+#define MAX_SCREEN_W 480
+extern int ngl_screen_w;
+typedef struct {
+    uint16_t slot;      /* sprite whose column is copied */
+    uint16_t x;         /* hardware X of the copy */
+    uint8_t  flip;      /* mirrored */
+    uint8_t  colour;    /* non-zero: every pixel in this palette index */
+    uint16_t pal;       /* with art: its palette */
+    const uint8_t *art; /* non-NULL: 16 colour indices per line of the sprite (512 lines) instead of its tiles */
+} NglExtraSprite;
+extern int (*ngl_extend)(const uint16_t *vram, int screen_w, NglExtraSprite *out, int max);
+/* filled by the module's extend call each frame (cleared before it): an X shift per sprite slot (HUD parts
+   moved to the edges) and a bit mask of fix layer rows whose left half moves to the left edge and right half to
+   the right edge */
+extern int16_t  ngl_slot_dx[384];
+extern uint8_t  ngl_slot_hide[384];   /* non-zero: not drawn this frame */
+extern uint32_t ngl_fix_spread;
+/* widescreen.c: patches the loaded set for `width` (> SCREEN_W); false (and width 320) if the set has no
+   widescreen module or its program is not the expected one */
+bool widescreen_setup(const char *set, int width);
+int  widescreen_width_setting(int choice);   /* menu choice 0..3 -> 320/400/424/480 */
+/* flicker to transparency (video.c): objects a game shows every other frame are mixed with the frame before;
+   the shadow palette (a game module sets it) darkens instead, by ngl_shadow_strength percent */
+extern int ngl_deflicker, ngl_shadow_palette, ngl_shadow_strength;
+void game_features_setup(const char *set);   /* widescreen.c: per-game settings that do not need widescreen */
+/* a 320-pixel background the module extends: its first tile (names bg_<tile>.png art), the first of its 20
+   sprite columns, the first and last columns with art, and its palette */
+typedef struct { uint32_t tile; int slot, first, last, pal; } WideBackground;
+int  widescreen_backgrounds(WideBackground *out, int max);   /* those in the last frame drawn */
+
 /* video.c */
 void video_init(const char *lo_rom_path);
 void video_render_line(int vpos, uint32_t *fb);
@@ -179,6 +214,31 @@ void hle_frame(void);
 void hle_watchdog_kick(void);              /* the 68000 wrote $300001 */
 bool hle_watchdog_line(void);              /* once per raster line; true after a watchdog reset */
 bool hle_load_bios_data(const char *path); /* NULL/invalid -> generate tables */   /* once per frame (CD-DA mailbox) */
+
+/* hd.c (STUDIO): HD replacement of one picture on the screen (KOF98's win portraits). A game module's frame hook
+   fills ngl_hd each frame; the renderer leaves those sprite slots out and marks in ngl_hd_mask the pixels where
+   something lies above the picture; hd_compose() returns the frame HD_SCALE times larger with the HD image. */
+#define HD_SCALE 4
+typedef struct {
+    bool active;
+    int  x, y, w, h;          /* the picture's rectangle on the screen (frame buffer pixels) */
+    int  slot0, slot1;        /* its sprite slots */
+    char path[1100];          /* the HD image */
+} NglHd;
+extern NglHd   ngl_hd;
+extern uint8_t ngl_hd_mask[MAX_SCREEN_W * SCREEN_H];
+extern void  (*ngl_frame_hook)(const uint16_t *vram, int screen_w);   /* game module, at the first visible line */
+extern int     ngl_present_scale;   /* present.cpp: the frame handed over is this many times larger */
+const uint32_t *hd_compose(const uint32_t *fb, int w, int h, int *ow, int *oh);
+
+/* music.c (STUDIO): MP3 replacements for music commands, <exe>/music/<game>/<code>.mp3 */
+void        music_setup(const char *set);
+void        music_rescan(void);
+const char *music_folder(void);
+bool        music_has(int code);
+int         music_playing(void);          /* the replaced code playing, -1 none */
+uint8_t     music_command(uint8_t cmd);   /* the command the driver gets instead */
+void        music_mix(int16_t *stereo, int frames);
 
 /* sound.cpp */
 void sound_init(void);
