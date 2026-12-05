@@ -6,8 +6,9 @@ reproduced here, only where things are.
 
 ## Status
 
-- `src/games/kof94.c`: the module exists, without patches: KOF94 plays in 4:3. `--wide-experimental` (launcher
-  and studio) widens it unpatched, to see what the game draws in the margins on its own.
+- `src/games/kof94.c`: the module exists, without finished patches: KOF94 plays in 4:3. `--wide-experimental`
+  (launcher and studio) widens it unpatched, to see what the game draws in the margins on its own; with
+  `NGL_KOF94_COLS=N` as well, the stage layers get N columns (investigation, below).
 - Unpatched, every stage is drawn only over the original window and the margins stay black; team mates
   standing in the background do appear in the margins (KOF94 does not seem to cull objects at the edge the way
   KOF98's sprite composer does).
@@ -42,11 +43,29 @@ not 32: on the USA stage, slots 18-32 and 1-7 (slots 8-17 hold other things), 51
 ring covering 352 pixels (hardware X -19..333), the same 352-pixel window as KOF98's. Widening KOF94 therefore
 needs more sprite columns per layer (a different slot allocation), not only wider constants.
 
-## Next (step 2)
+## Step 2 so far: the stage layer routine
 
-1. Find the layer routine that fills the SCB4 shadow (`$10947E`): watch RAM writes into it (a RAM write watch
-   for the studio is the first tool to add), then read the routine: its column count (22), the 352-pixel
-   window, the visibility test, and where its sprite slots come from.
+Found with the RAM write watch (`kof-studio --watch-writes LO-HI:FROM-TO:file`) on the SCB4 shadow:
+
+- The shadow buffer at `$10947E` starts with a VRAM address (`$8461`: the double buffer alternates the sprite
+  slots each frame) followed by the X of consecutive slots.
+- `$001C90` draws one layer object (A4) into the shadow buffers: `+$60` (byte) is the number of columns, `+$6A`
+  the first sprite slot, `+$78` the scroll position, `+$7C` Y, `+$A0` a table of per-column offsets. Slot and
+  buffer indices wrap at `& $3F` (bytes), a ring of 32 columns, so a layer can have up to 32.
+- The column count is set by `move.b #imm,($60,A4)` (`19 7C 00 nn 00 60`) in each layer's setup: 44 places,
+  30 of them 22 columns (`$16`), three 32, others 11-21. (In the MAME file `055-p1.p1` the two halves are
+  swapped: file offset `$13xxxx` is 68000 address `$03xxxx`.)
+
+Experiment (`NGL_KOF94_COLS=N` with `--wide-experimental`, in src/games/kof94.c): the 22-column layers get N.
+- 28 columns: the USA and China stages fill most of the wide picture; the extra columns appear on the right
+  only, so the left margin stays partly black.
+- 32 columns: stray sprites (the USA stage's top), so 32 overruns something; 28 is the safe direction.
+
+## Next
+
+1. Shift the layers' first column left by the margin (rounded to 16): find where `$001C90`'s start X
+   (`($7B0,A5)`, from `+$6C - +$6A`, the scroll `+$78` and the routines at `$2152`, `$217C`) and the map column
+   streaming that fills the tiles (SCB1) are computed, and widen the streaming window to match.
 2. The camera limits per stage and the wall positions (the 9 stage setups).
 3. The other screens (team select, story, endings), text rows, shadows (flicker palette), sound driver
    commands for MP3 music.

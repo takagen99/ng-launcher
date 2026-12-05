@@ -127,6 +127,38 @@ bool studio_trace(const char *prefix, uint64_t from, uint64_t to)
     return true;
 }
 
+/* RAM write watch: every CPU write into [lo, hi) during frames [from, to], with the writing instruction */
+extern void (*ngl_write_hook)(uint32_t a, int size, uint32_t v);
+static uint32_t ww_lo, ww_hi;
+static FILE *ww_out;
+static unsigned long ww_count;
+
+static void on_write(uint32_t a, int size, uint32_t v)
+{
+    if (a + (uint32_t)size <= ww_lo || a >= ww_hi) return;
+    if (ww_count++ > 2000000) return;
+    fprintf(ww_out, "%llu %3d %06x %d %0*x %06x\n", (unsigned long long)ng->frame, ng->vpos, a, size, size * 2, v, cur_pc);
+}
+
+bool studio_watch_writes(const char *path, uint32_t lo, uint32_t hi, uint64_t from, uint64_t to)
+{
+    ww_out = fopen(path, "w");
+    if (!ww_out) return false;
+    fprintf(ww_out, "# frame line address size value pc\n");
+    ww_lo = lo; ww_hi = hi; ww_count = 0;
+    studio_reset();
+    while (ng->frame <= to) {
+        bool on = ng->frame >= from;
+        if (on) { ngl_write_hook = on_write; ngl_pc_hook = on_pc; }
+        uint8_t p1 = 0, p2 = 0, st = 0;
+        studio_script_input(&p1, &p2, &st);
+        studio_frame(p1, p2, st);
+        ngl_write_hook = NULL; ngl_pc_hook = NULL;
+    }
+    fclose(ww_out);
+    return true;
+}
+
 void studio_script_clear(void) { free(steps); steps = NULL; nsteps = 0; }
 
 void studio_script_poke(uint64_t from, uint64_t to, uint32_t addr, uint8_t val)

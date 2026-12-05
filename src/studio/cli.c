@@ -44,7 +44,7 @@ int studio_cli(int argc, char **argv)
         if (argv[i][0] != '-') { set = argv[i]; break; }
     for (int i = 1; i < argc; i++)
         if (!strncmp(argv[i], "--scan-sounds", 13) || !strncmp(argv[i], "--export-", 9) || !strcmp(argv[i], "--shot") ||
-            !strcmp(argv[i], "--list-sounds") || !strcmp(argv[i], "--trace") || !strcmp(argv[i], "--disasm") || !strcmp(argv[i], "--k98") || !strcmp(argv[i], "--art-template") || !strcmp(argv[i], "--extract-portraits") || !strcmp(argv[i], "--snd-seq") || !strcmp(argv[i], "--sample-test") || !strcmp(argv[i], "--mod-test"))
+            !strcmp(argv[i], "--list-sounds") || !strcmp(argv[i], "--trace") || !strcmp(argv[i], "--disasm") || !strcmp(argv[i], "--k98") || !strcmp(argv[i], "--art-template") || !strcmp(argv[i], "--extract-portraits") || !strcmp(argv[i], "--snd-seq") || !strcmp(argv[i], "--watch-writes") || !strcmp(argv[i], "--sample-test") || !strcmp(argv[i], "--mod-test"))
             action = true;
     if (!action) return -1;
     for (int i = 1; i < argc; i++) {
@@ -57,7 +57,13 @@ int studio_cli(int argc, char **argv)
     bool shot_first = true;
     for (int i = 1; i < argc; i++) {
         const char *a = argv[i], *v = i + 1 < argc ? argv[i + 1] : "";
-        if (!strcmp(a, "--snd-seq")) {                /* --snd-seq CODE@FRAME,CODE@FRAME... : loudness per second */
+        if (!strcmp(a, "--watch-writes")) {          /* --watch-writes LO-HI:FROM-TO:file.txt (hex addresses) */
+            unsigned lo, hi; unsigned long long f0, f1; char path[600];
+            if (sscanf(v, "%x-%x:%llu-%llu:%599s", &lo, &hi, &f0, &f1, path) == 5)
+                fprintf(stderr, "write watch %06x-%06x frames %llu-%llu -> %s: %s\n", lo, hi, f0, f1, path,
+                        studio_watch_writes(path, lo, hi, f0, f1) ? "ok" : "failed");
+            i++;
+        } else if (!strcmp(a, "--snd-seq")) {                /* --snd-seq CODE@FRAME,CODE@FRAME... : loudness per second */
             snd_prepare();
             snd_play(0);
             int codes[16], at[16], n = 0;

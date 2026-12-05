@@ -108,6 +108,8 @@ bool studio_script_load(const char *path);     /* "FRAME[-END] key+key" lines (k
 void studio_script_input(uint8_t *p1, uint8_t *p2, uint8_t *st);   /* ORs in the keys for ng->frame */
 bool studio_trace(const char *prefix, uint64_t from, uint64_t to);
 void studio_script_clear(void);
+/* writes into [lo, hi) during frames from..to (from power-on, with the script): "frame line addr size value pc" */
+bool studio_watch_writes(const char *path, uint32_t lo, uint32_t hi, uint64_t from, uint64_t to);
 void studio_script_poke(uint64_t from, uint64_t to, uint32_t addr, uint8_t val);
 /* portraits.c: KOF98 win portraits of characters first..last, won from base_script (a Team VS win) */
 int  studio_extract_portraits(const char *base_script, const char *dir, int first, int last);

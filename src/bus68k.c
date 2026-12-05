@@ -261,13 +261,17 @@ static inline uint32_t code_addr(uint32_t a)
     if (ng->sys == SYS_AES) return a < 0x100000 ? 0xFFFFFFFF : (0x100000 | (a & 0xFFFF));
     return a;
 }
+/* STUDIO: observer of CPU writes (KOF Studio's RAM write watch) */
+void (*ngl_write_hook)(uint32_t a, int size, uint32_t v);
 void m68k_write_memory_8(unsigned int a, unsigned int v)  {
+    if (ngl_write_hook) ngl_write_hook(a & 0xFFFFFF, 1, v);
     if (ngl_verify) { ngl_verify_write(a, 1, v); if ((a & 0xFFFFFF) >= 0x200000) return; }
     uint32_t ca = code_addr(a);
     if (ca != 0xFFFFFFFF && ngl_code_page[ca >> 16]) ngl_code_write(ca);   /* code overwritten? */
     bus_write8(a, (uint8_t)v);
 }
 void m68k_write_memory_16(unsigned int a, unsigned int v) {
+    if (ngl_write_hook) ngl_write_hook(a & 0xFFFFFF, 2, v);
     if (ngl_verify) { ngl_verify_write(a & ~1u, 2, v); if ((a & 0xFFFFFF) >= 0x200000) return; }
     uint32_t ca = code_addr(a & ~1u);
     if (ca != 0xFFFFFFFF && ngl_code_page[ca >> 16]) { ngl_code_write(ca); ngl_code_write(ca | 1); }
