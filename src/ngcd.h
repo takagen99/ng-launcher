@@ -155,7 +155,10 @@ extern int (*ngl_extend)(const uint16_t *vram, int screen_w, NglExtraSprite *out
    the right edge */
 extern int16_t  ngl_slot_dx[384];
 extern uint8_t  ngl_slot_hide[384];   /* non-zero: not drawn this frame */
+extern uint8_t  ngl_slot_bare[384];   /* non-zero: only its copies are drawn this frame (art replacing it) */
 extern uint32_t ngl_fix_spread;
+extern int      ngl_fill_s0, ngl_fill_s1;   /* STUDIO: sprite slots of a solid fill (a flash) that continues into the
+                                               margins along its own edges; s1 < s0: none (video.c) */
 /* widescreen.c: patches the loaded set for `width` (> SCREEN_W); false (and width 320) if the set has no
    widescreen module or its program is not the expected one */
 bool widescreen_setup(const char *set, int width);
@@ -223,7 +226,10 @@ typedef struct {
     bool active;
     int  x, y, w, h;          /* the picture's rectangle on the screen (frame buffer pixels) */
     int  slot0, slot1;        /* its sprite slots */
+    int  cover0;              /* > 0: slots cover0..slot0-1 lie behind the picture (team mates): hidden where the
+                                 original picture is opaque, as it hid them (an HD image of another shape) */
     char path[1100];          /* the HD image */
+    int  bx0, bx1, by0;       /* where the original picture has pixels (renderer, this frame; bx1 < bx0: none) */
 } NglHd;
 extern NglHd   ngl_hd;
 extern uint8_t ngl_hd_mask[MAX_SCREEN_W * SCREEN_H];

@@ -34,6 +34,26 @@ static int classify(const char *name, int *num)
     /* STUDIO: ".bin" sets with a letter between the kind and the number, e.g. kof98h "242-mg1.bin" */
     if (dot - name >= 4 && dot[-4] == '-' && dot[-1] == '1' && strcasecmp(dot, ".bin") == 0 &&
         tolower((unsigned char)dot[-3]) == 'm') { *num = 1; return K_M; }
+    /* STUDIO: hack sets with a suffix after the number, e.g. kof98ae "242-p1ae.bin", "242-c5ae.bin"; its C-ROMs
+     * past c9 are "c91ae".."c93ae" (c10-c12) */
+    const char *dash = strrchr(name, '-');
+    if (dash && strcasecmp(dot, ".bin") == 0 && dot - dash >= 3 && isdigit((unsigned char)dash[2])) {
+        char t = (char)tolower((unsigned char)dash[1]);
+        const char *q = dash + 2; int d = 0, nd = 0;
+        while (isdigit((unsigned char)*q)) { d = d * 10 + (*q - '0'); q++; nd++; }
+        bool suffix = q < dot && isalpha((unsigned char)*q);
+        if (suffix || (nd == 1 && q == dot && t != 's' && t != 'm')) {
+            if (nd == 2 && d >= 91) d = 9 + (d - 90);
+            *num = d;
+            switch (t) {
+            case 'p': return K_P;
+            case 's': if (d == 1) return K_S; break;
+            case 'm': if (d == 1) return K_M; break;
+            case 'v': return K_V;
+            case 'c': return K_C;
+            }
+        }
+    }
     char ext[16]; int n = 0;
     for (const char *p = dot + 1; *p && n < 15; p++) ext[n++] = (char)tolower((unsigned char)*p);
     ext[n] = 0;

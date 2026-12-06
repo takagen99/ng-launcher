@@ -74,6 +74,7 @@ static const struct { uint32_t tile; int period, colour, bands; const char *art;
     { 0x097B6, 0, 0, 0, "stone-red.png", 80, 80 }, /* red stone behind the title logo */
     { 0x094FC, 0, 0, 0 }, { 0x09B72, 0, 0, 0 },     /* intro */
     { 0x0D23F, 0, 0, 0 }, { 0x0D526, 0, 0, 0 },
+    { 0x099BC, 0, 0, 0 },                           /* intro: Kyo from behind (top rows in the bars' tile) */
     { 0x08DD0, 0, 0, 0 }, { 0x08EE8, 0, 0, 0 },     /* team story */
     { 0x0E15F, 0, 0, 0 }, { 0x0E1A7, 0, 0, 0 }, { 0x0E1F3, 0, 0, 0 },   /* continue countdown */
     { 0x0E237, 0, 0, 0 }, { 0x0E273, 0, 0, 0 }, { 0x0E29B, 0, 0, 0 },
@@ -191,6 +192,21 @@ static const uint8_t *art_column(int bg, int x)
     return any ? px : NULL;
 }
 
+/* a user's art (bg_<tile>.png, not the bundled margin art) painted in the middle as well (X 80-399, the original
+   picture) replaces the whole picture, not only the margins */
+static bool art_is_full(int bg)
+{
+    static signed char st[N_BG];
+    if (!st[bg]) {
+        art_column(bg, 0);
+        st[bg] = -1;
+        if (!kof98_bg[bg].art && art[bg].png && art[bg].w >= 80 + SCREEN_W)
+            for (int y = 0; y < art[bg].h && st[bg] < 0; y++)
+                for (int x = 80; x < 80 + SCREEN_W; x++) if (art[bg].png[y * art[bg].w + x]) { st[bg] = 1; break; }
+    }
+    return st[bg] > 0;
+}
+
 static uint32_t first_tile(const uint16_t *vram, int n, int rows)
 {
     if (rows > 32) rows = 32;
@@ -248,7 +264,11 @@ static int kof98_fight(const uint16_t *vram, const int *sx, const int *sy, const
                 if (x > hi) { hi = x; hi_n = n; }
             }
             if (lo_n < 0) { s = e + 1; continue; }
-            if (getenv("NGL_WIDE_DEBUG")) port_log("layer %d-%d y %d visible screen x %d..%d (W %d)\n", s, e, sy[s], lo, hi + 16, W);
+            if (getenv("NGL_WIDE_DEBUG")) {
+                int tiles = 0, cells = 0;
+                for (int n = s; n <= e; n++) for (int r = 0; r < srows[n] && r < 32; r++, cells++) tiles += vram[n * 64 + r * 2] != 0;
+                port_log("layer %d-%d y %d rows %d visible screen x %d..%d (W %d) tiles %d/%d\n", s, e, sy[s], srows[s], lo, hi + 16, W, tiles, cells);
+            }
             /* the neighbour of a column in screen order: the next slot round the ring */
             #define RING(n, d) (s + (((n) - s + (d)) % len + len) % len)
             if (lo > 0 && lo <= margin + 8)                    /* a gap at the left, inside the margin */
@@ -296,11 +316,21 @@ static int kof98_fight(const uint16_t *vram, const int *sx, const int *sy, const
        never split: the messages beside the fighters (rows 9-22: "RUSH n HITS", "COUNTER", "YOU LOST.",
        "ADVANTAGE GIVEN. GOOD LUCK!", ...) */
     bool side_text[2] = { false, false };
+    static int mid_busy[32];             /* frames since the row last showed text in its middle (a centred line
+                                            that blinks or is redrawn can leave the middle empty for a frame:
+                                            it must not jump to the edges then) */
     for (int row = 9; row <= 22; row++) {
         bool mid_empty = true;
         for (int col = 18; col <= 21; col++) mid_empty &= fix_blank(vram, col, row);
-        if (!mid_empty) continue;
+        if (!mid_empty) { mid_busy[row] = 60; continue; }
+        if (mid_busy[row] > 0) { mid_busy[row]--; continue; }
         ngl_fix_spread |= 1u << row;
+        if (getenv("NGL_WIDE_DEBUG")) {
+            char m[41]; bool any = false;
+            for (int col = 0; col < 40; col++) { m[col] = fix_blank(vram, col, row) ? '.' : '#'; any |= m[col] == '#'; }
+            m[40] = 0;
+            if (any) port_log("spread row %d frame %llu %s\n", row, (unsigned long long)ng->frame, m);
+        }
         if (row <= 11)
             for (int col = 1; col < 39; col++) if (!fix_blank(vram, col, row)) side_text[col >= 20] = true;
     }
@@ -334,6 +364,65 @@ static int kof98_extend(const uint16_t *vram, int screen_w, NglExtraSprite *out,
         zoom_x = (zoom >> 8) & 0x0F;
         sx[n] = x; sy[n] = y; srows[n] = rows; full[n] = zoom_x == 15;
     }
+    if (getenv("NGL_SPR_DUMP")) {                 /* investigation: the sprites of the last frame, to a file */
+        char dp[600]; snprintf(dp, sizeof dp, getenv("NGL_SPR_DUMP"), (unsigned long long)ng->frame);   /* may hold %llu */
+        FILE *df = fopen(dp, "w");
+        if (df) {
+            for (int n = 1; n < 381; n++) if (srows[n])
+                fprintf(df, "spr %3d x %3d y %3d rows %2d sticky %d tile %05X pal %02X zoom %04X%c", n, sx[n], sy[n], srows[n], (vram[0x8200 + n] >> 6) & 1,
+                        (unsigned)(vram[n * 64] | (vram[n * 64 + 1] & 0xF0) << 12), vram[n * 64 + 1] >> 8, vram[0x8000 + n], 10);
+            for (int n = 1; n < 381; n++) if (srows[n]) {
+                fprintf(df, "col %3d:", n);
+                for (int r = 0; r < srows[n] && r < 32; r++) fprintf(df, " %05X/%02X", (unsigned)(vram[n * 64 + r * 2] | (vram[n * 64 + r * 2 + 1] & 0xF0) << 12), vram[n * 64 + r * 2 + 1] >> 8);
+                fputc(10, df);
+            }
+            fclose(df);
+        }
+    }
+    /* blocks of art that touch the 320-pixel picture's left or right edge (chained columns, not a full-width
+       background): mirrored into the margins when every tile belongs to a listed effect */
+    static const struct { uint32_t lo, hi; uint8_t pal_lo, pal_hi; } kof98_edge[] = {
+        { 0x0E400, 0x0EC00, 0x5D, 0x5E },        /* intro: the fire around Kyo */
+    };
+    for (int h = 1; h < 381; h++) {
+        if ((vram[0x8200 + h] & 0x40) || !srows[h] || !full[h]) continue;
+        int last = h;
+        while (last + 1 < 381 && (vram[0x8200 + last + 1] & 0x40)) last++;
+        int x0 = sx[h], x1 = sx[last] + 16;
+        bool at_left = x0 == 0, at_right = x1 == SCREEN_W;
+        if (!at_left && !at_right) { h = last; continue; }
+        int kind = -1;
+        for (size_t i = 0; i < sizeof kof98_edge / sizeof *kof98_edge && kind < 0; i++) {
+            bool ok = true, any = false;
+            for (int k = h; k <= last && ok; k++)
+                for (int r = 0; r < srows[h] && r < 32 && ok; r++) {
+                    uint32_t t = vram[k * 64 + r * 2] | (uint32_t)(vram[k * 64 + r * 2 + 1] & 0xF0) << 12;
+                    uint8_t p = vram[k * 64 + r * 2 + 1] >> 8;
+                    if (!t) continue;
+                    any = true;
+                    ok = t >= kof98_edge[i].lo && t < kof98_edge[i].hi && p >= kof98_edge[i].pal_lo && p <= kof98_edge[i].pal_hi;
+                }
+            if (ok && any) kind = (int)i;
+        }
+        if (kind >= 0) {
+            int len = last - h + 1;
+            for (int c = 1; at_left && 16 - 16 * c > -margin && n_out < max; c++) {
+                NglExtraSprite *e = &out[n_out++];
+                memset(e, 0, sizeof *e);
+                int m = len < 2 ? len : 2, i = (c - 1) % (2 * m);   /* the outer 2 columns (Kyo's hair reaches the 3rd), mirrored back and forth */
+                e->slot = (uint16_t)(h + (i < m ? i : 2 * m - 1 - i)); e->flip = i < m;
+                e->x = (uint16_t)((-16 * c) & 0x1FF);
+            }
+            for (int c = 1; at_right && SCREEN_W + 16 * (c - 1) < SCREEN_W + margin && n_out < max; c++) {
+                NglExtraSprite *e = &out[n_out++];
+                memset(e, 0, sizeof *e);
+                int m = len < 2 ? len : 2, i = (c - 1) % (2 * m);
+                e->slot = (uint16_t)(last - (i < m ? i : 2 * m - 1 - i)); e->flip = i < m;
+                e->x = (uint16_t)((SCREEN_W + 16 * (c - 1)) & 0x1FF);
+            }
+        }
+        h = last;
+    }
     for (int s = 0; s + 20 <= 381; s++) {
         if (sx[s] != 0 || srows[s] == 0 || !full[s]) continue;
         int k = 1;
@@ -347,14 +436,62 @@ static int kof98_extend(const uint16_t *vram, int screen_w, NglExtraSprite *out,
         while (a < b && !first_tile(vram, s + a, srows[s])) a++;
         while (b > a && !first_tile(vram, s + b, srows[s])) b--;
         if (a > 2 || b < 17) continue;
+        int filled = 0, cells = 0;       /* how much of the row has tiles */
+        for (int k = a; k <= b; k++)
+            for (int r = 0; r < srows[s] && r < 32; r++, cells++)
+                filled += (vram[(s + k) * 64 + r * 2] | (vram[(s + k) * 64 + r * 2 + 1] & 0xF0)) != 0;
         uint32_t t = first_tile(vram, s + a, srows[s]);
         int bg = -1;
         for (size_t i = 0; i < N_BG; i++) if (kof98_bg[i].tile == t) bg = (int)i;
-        if (bg < 0) continue;
+        if (bg >= 0 && kof98_bg[bg].bands && !same_columns(vram, s + a, s + b, srows[s])) {
+            /* a picture whose top rows use the letterbox bars' tile ($09128): known by its first other tile */
+            t = 0; bg = -1;
+            for (int r = 0; r < srows[s] && r < 32 && !t; r++) {
+                uint32_t c0 = vram[(s + a) * 64 + r * 2] | (uint32_t)(vram[(s + a) * 64 + r * 2 + 1] & 0xF0) << 12;
+                if (c0 && c0 != 0x09128) t = c0;
+            }
+            for (size_t i = 0; i < N_BG; i++) if (kof98_bg[i].tile == t && !kof98_bg[i].bands) bg = (int)i;
+        }
+        if (bg < 0 && getenv("NGL_WIDE_DEBUG")) port_log("unknown background %05X at slots %d-%d frame %llu\n", (unsigned)t, s + a, s + b, (unsigned long long)ng->frame);
+        /* the win screen's slash is a stroke across a row of mostly empty columns that can start with a listed
+           tile ($08EE8): no copies of it into the margins */
+        if (bg >= 0 && kof98_bg[bg].tile == 0x08EE8 && 2 * filled < cells) continue;
+        if (bg < 0) {
+            /* a solid full-width fill no list knows, mostly one tile (the white that widens from the win screen's
+               slash; not the story texts, whose tiles all differ): the renderer continues it into the margins
+               along its own edges (video.c) */
+            if (4 * filled < 3 * cells) continue;
+            uint32_t most = 0; int most_n = 0;
+            for (int k = a; k <= b && most_n * 2 < filled; k++)
+                for (int r = 0; r < srows[s] && r < 32; r++) {
+                    uint32_t c0 = vram[(s + k) * 64 + r * 2] | (uint32_t)(vram[(s + k) * 64 + r * 2 + 1] & 0xF0) << 12;
+                    if (!c0 || c0 == most) continue;
+                    int cnt = 0;
+                    for (int k2 = a; k2 <= b; k2++)
+                        for (int r2 = 0; r2 < srows[s] && r2 < 32; r2++)
+                            cnt += (vram[(s + k2) * 64 + r2 * 2] | (uint32_t)(vram[(s + k2) * 64 + r2 * 2 + 1] & 0xF0) << 12) == c0;
+                    if (cnt > most_n) { most_n = cnt; most = c0; }
+                }
+            if (most_n * 2 < filled) continue;
+            ngl_fill_s0 = s + a; ngl_fill_s1 = s + b;
+            s += 19;
+            continue;
+        }
         if (kof98_bg[bg].bands && !same_columns(vram, s + a, s + b, srows[s])) continue;
         wide_seen_add((WideBackground){ kof98_bg[bg].tile, s, a, b, vram[(s + a) * 64 + 1] >> 8 });
+        if (getenv("NGL_WIDE_DEBUG")) port_log("background %05X at slots %d-%d\n", (unsigned)t, s + a, s + b);
         int period = kof98_bg[bg].period, colour = kof98_bg[bg].colour;
         uint16_t pal = vram[(s + a) * 64 + 1] >> 8;
+        if (art_is_full(bg))                 /* the art replaces the picture's 20 columns too (drawn with its first) */
+            for (int k = 0; k < 20 && n_out < max; k++) {
+                if (k != a) ngl_slot_hide[s + k] = 1;
+                else ngl_slot_bare[s + k] = 1;     /* it carries the art: only its copies */
+                const uint8_t *px = art_column(bg, 16 * k);
+                if (!px) continue;
+                NglExtraSprite *e = &out[n_out++];
+                memset(e, 0, sizeof *e);
+                e->slot = (uint16_t)(s + a); e->x = (uint16_t)(16 * k); e->art = px; e->pal = pal;
+            }
         for (int c = 1; 16 * (a - c) + 16 > -margin && n_out < max; c++) {
             NglExtraSprite *e = &out[n_out++];
             memset(e, 0, sizeof *e);
@@ -497,6 +634,13 @@ static void kof98_frame(const uint16_t *v, int screen_w)
     int margin = (screen_w - SCREEN_W) / 2;
     ngl_hd.active = true;
     ngl_hd.slot0 = b0; ngl_hd.slot1 = b1;
+    /* behind the portrait: everything after the background (the stone: its first slot and the columns chained
+       to it) - the team mates, which the original portrait covered */
+    int bg = 1;
+    while (bg < 8 && !(v[bg * 64] == 0x8DD0 && !(v[bg * 64 + 1] & 0xF0))) bg++;
+    while (bg + 1 < b0 && ((v[0x8200 + bg + 1] & 0x40) ||                /* chained, or the next column of the run */
+           (crow[bg + 1] == crow[bg] && cy[bg + 1] == cy[bg] && cx[bg + 1] == ((cx[bg] + 16) & 0x1FF)))) bg++;
+    ngl_hd.cover0 = bg + 1 < b0 ? bg + 1 : 0;
     ngl_hd.x = ((cx[b0] + margin) & 0x1FF) >= 0x1C0 ? ((cx[b0] + margin) & 0x1FF) - 0x200 : ((cx[b0] + margin) & 0x1FF);
     ngl_hd.y = ((0x200 - cy[b0]) & 0x1FF) - FIRST_VIS_LINE;
     ngl_hd.w = (b1 - b0 + 1) * 16; ngl_hd.h = crow[b0] * 16;

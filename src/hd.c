@@ -79,7 +79,9 @@ static uint32_t *png_load(const char *path, int *w, int *h)
 /* ---------- the image, scaled once to the size it is drawn at ------------------------------------------------ */
 static struct { char path[1100]; uint32_t *src; int sw, sh; uint32_t *scaled; int w, h; bool failed; } img;
 
-static const uint32_t *hd_image(const char *path, int w, int h)
+double ngl_pixel_aspect = 1.0;   /* width / height of a game pixel on the screen (present.cpp) */
+
+static bool hd_load(const char *path)
 {
     if (strcmp(path, img.path)) {
         free(img.src); free(img.scaled);
@@ -89,7 +91,12 @@ static const uint32_t *hd_image(const char *path, int w, int h)
         img.failed = !img.src;
         if (img.src) port_log("hd: %s (%dx%d)\n", path, img.sw, img.sh);
     }
-    if (img.failed) return NULL;
+    return !img.failed;
+}
+
+static const uint32_t *hd_image(const char *path, int w, int h)
+{
+    if (!hd_load(path) || w <= 0 || h <= 0) return NULL;
     if (img.scaled && img.w == w && img.h == h) return img.scaled;
     free(img.scaled);
     img.scaled = malloc((size_t)w * h * 4); img.w = w; img.h = h;
@@ -136,7 +143,21 @@ const uint32_t *hd_compose(const uint32_t *fb, int w, int h, int *ow, int *oh)
 {
     if (!ngl_hd.active) return NULL;
     const int S = HD_SCALE, W = w * S, H = h * S;
-    const uint32_t *pic = hd_image(ngl_hd.path, ngl_hd.w * S, ngl_hd.h * S);
+    if (!hd_load(ngl_hd.path)) return NULL;
+    /* the image keeps its own proportions as seen on the screen (game pixels are ngl_pixel_aspect wide). It
+     * stands where the original picture's pixels are: from their top to the rectangle's bottom edge, centred on
+     * them (the picture's sprite columns can hold empty space); without them, in the rectangle */
+    const int BW = ngl_hd.w * S, BH = ngl_hd.h * S;
+    const double par = ngl_pixel_aspect > 0.2 && ngl_pixel_aspect < 5 ? ngl_pixel_aspect : 1.0;
+    const bool seen = ngl_hd.bx1 >= ngl_hd.bx0 && ngl_hd.by0 >= ngl_hd.y && ngl_hd.by0 < ngl_hd.y + ngl_hd.h;
+    int th = seen ? (ngl_hd.y + ngl_hd.h - ngl_hd.by0) * S : BH;
+    int tw = (int)lround(th * (double)img.sw / img.sh / par);
+    if (!seen && tw > BW) { tw = BW; th = (int)lround(BW * par * img.sh / img.sw); }
+    if (tw < 1) tw = 1;
+    if (th < 1) th = 1;
+    const int cx = seen ? (ngl_hd.bx0 + ngl_hd.bx1 + 1) * S / 2 : ngl_hd.x * S + BW / 2;
+    const int ox = cx - tw / 2, oy = ngl_hd.y * S + (BH - th);
+    const uint32_t *pic = hd_image(ngl_hd.path, tw, th);
     if (!pic) return NULL;
     static uint32_t *out; static size_t cap;
     if ((size_t)W * H > cap) { free(out); cap = (size_t)W * H; out = malloc(cap * 4); }
@@ -146,14 +167,14 @@ const uint32_t *hd_compose(const uint32_t *fb, int w, int h, int *ow, int *oh)
             uint32_t *o = out + (size_t)y * S * W + (size_t)x * S;
             for (int dy = 0; dy < S; dy++, o += W) for (int dx = 0; dx < S; dx++) o[dx] = c;
         }
-    for (int py = 0; py < ngl_hd.h * S; py++) {
-        int Y = ngl_hd.y * S + py;
+    for (int py = 0; py < th; py++) {
+        int Y = oy + py;
         if (Y < 0 || Y >= H) continue;
-        for (int px = 0; px < ngl_hd.w * S; px++) {
-            int X = ngl_hd.x * S + px;
+        for (int px = 0; px < tw; px++) {
+            int X = ox + px;
             if (X < 0 || X >= W) continue;
             if (ngl_hd_mask[(Y / S) * w + X / S]) continue;                     /* something lies above */
-            uint32_t s = pic[(size_t)py * ngl_hd.w * S + px], a = s >> 24;
+            uint32_t s = pic[(size_t)py * tw + px], a = s >> 24;
             if (!a) continue;
             uint32_t d = out[(size_t)Y * W + X];
             uint32_t r = (((s >> 16) & 255) * a + ((d >> 16) & 255) * (255 - a)) / 255;

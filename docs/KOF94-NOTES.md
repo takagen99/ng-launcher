@@ -6,12 +6,9 @@ reproduced here, only where things are.
 
 ## Status
 
-- `src/games/kof94.c`: the module exists, without finished patches: KOF94 plays in 4:3. `--wide-experimental`
-  (launcher and studio) widens it unpatched, to see what the game draws in the margins on its own; with
-  `NGL_KOF94_COLS=N` as well, the stage layers get N columns (investigation, below).
-- Unpatched, every stage is drawn only over the original window and the margins stay black; team mates
-  standing in the background do appear in the margins (KOF94 does not seem to cull objects at the edge the way
-  KOF98's sprite composer does).
+- `src/games/kof94.c` widens KOF94 with the normal Widescreen setting (launcher Game Settings, `--widescreen`).
+  Done: the stage layers in fights (step 2 below). Still to do, step by step: the other screens (title, team
+  select, story, endings) and the text rows; `--wide-experimental` is no longer needed.
 
 ## Getting around
 
@@ -61,32 +58,38 @@ Experiment (`NGL_KOF94_COLS=N` with `--wide-experimental`, in src/games/kof94.c)
   only, so the left margin stays partly black.
 - 32 columns: stray sprites (the USA stage's top), so 32 overruns something; 28 is the safe direction.
 
-## Step 2: wider layers (src/games/kof94.c, opt-in with --wide-experimental)
+## Step 2: wider stage layers (src/games/kof94.c, opt-in with --wide-experimental)
 
-- The first column moves L columns left (L covers the margin, 4 at 424 pixels) and the 22-column layers get
-  22 + 2L columns: `$0021AA` (the ring slot of the first column, `+$6C`) and `$001C9E` (its X) call two small
-  routines placed in unused, zero-filled P-ROM at `$0FF800`/`$0FF840` (the free run is `$0FF033-$0FFB0C`), only
-  for unzoomed layers (`+$68 = $FF`).
-- Result: on all nine stages the left margin now shows stage art; on several (Brazil, China, Korea, USA) the
-  right margin shows leftover graphics (the SNK logo's tiles).
-- Why: there is no tile streaming during a fight (no SCB1 writes after the stage starts). A layer's art is
-  loaded once into its 32-column ring, and the stages are narrow: on the USA stage the main layer has 28 columns
-  of art (448 pixels; ring slots 14-17 keep other graphics). The camera range in a fight is about 140 pixels
-  (`$10904C` 335..475): the stages are the 320-pixel view plus the camera's travel, about 450 pixels, against
-  KOF98's 768.
+The stages are 768 pixels wide, like KOF98's (checked by forcing the fighters to both ends, and against the
+fightersgeneration.com stage rips, all 768 wide). The camera word `$10904C` runs from `$5008` (`$100`) to
+`$4FFC` (`$2D0`), both set for every stage at `$035B3A`; the parallax layers' limits (`$5000-$5010`) follow from
+them. Tiles are streamed one 16-pixel column at a time:
 
-## The decision this leads to
+| Address | What |
+|---|---|
+| `$0018B0` | the column entering on the right: ring index +20 (`$1908`), map X +320 (`$199A`), loader `$1B4E` (20 rows) |
+| `$0018C6` | the column entering on the left: index -2, map X -32 |
+| `$001908`, `$001956` | the ring slot of a column; both also set `+$6C` (first column = scroll/16 - 2, or -1 when moving right) |
+| `$001B9C` | vertical streaming: one row across 24 columns |
+| `$00244C` | the stage-start fill: four 16x16-tile map chunks, the whole 32-column ring |
+| `$001C7E` | the layer drawing; the column X follows from `+$6C` |
 
-A 424-pixel view on a ~450-pixel stage leaves the camera almost no travel. Options:
+The patch (L = margin in columns, 4 at 424 pixels):
+- layers of n columns get n + 2L where that is 23-31 (no layer has such a count; this is how the routines
+  recognise a widened, unzoomed layer),
+- `+$6C` L columns lower at `$21AA`, `$1948` and `$198C` (the ends of `$1908`/`$1956`),
+- the streaming L columns further out on both sides,
+- one column of the window re-streamed per frame from `$1C7E` (counter: the layer object's unused byte `+$FF`),
+  because the stage-start fill and the vertical streaming do not cover the extra columns,
+- the camera's left limit `$100 + margin + 8` (the stage's left end lies 8 pixels inside the original picture);
+  the right limit already shows art to the edge.
 
-1. Keep the stage art faithful: narrow the camera range per stage (as for KOF98) so the view never leaves the
-   art. At 424 the camera barely moves (about 24 pixels), at 400 about 48; fighters can stand further apart.
-2. Keep the original camera travel and fill what lies beyond a stage's art: mirrored edge columns (as KOF98's
-   Korea far layer), or painted art per stage (margin art templates extended to stage layers).
-3. A narrower widescreen for KOF94 (e.g. 384) as a compromise between the two.
+Result: all nine stages show art across the 424-pixel picture at both ends and in between. Left: a thin dark
+strip at the top-left of the Korea and Italy far layers at the left end; 480 pixels (L would be 5) keeps 16
+black pixels each side.
 
 ## Then
 
-1. The chosen camera/stage-edge handling; the wall positions.
-2. The other screens (team select, story, endings), text rows, shadows (flicker palette), sound driver
-   commands for MP3 music.
+1. The other screens (team select, story, endings), the text rows (credits), shadows (flicker palette), sound
+   driver commands for MP3 music.
+2. The Korea/Italy far layers at the left end.

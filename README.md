@@ -13,6 +13,11 @@ everything generated from them (translated code, caches) stays on your computer.
 
 **[Manual](docs/MANUAL.md)** – menus and where each option is, controls, command line, adding games to Steam.
 
+> **This fork** ([takagen99/ng-launcher](https://github.com/takagen99/ng-launcher)) builds on
+> [vornoff/neogeo-launcher](https://github.com/vornoff/neogeo-launcher) and adds a **widescreen treatment for
+> The King of Fighters series**, starting with KOF '98, plus **KOF Studio**, a modding tool. See
+> [KOF widescreen](#kof-widescreen) below.
+
 ## Supported systems
 
 | System | Games | How they play |
@@ -41,6 +46,51 @@ AES or MVS is chosen globally or per game (see [Home and arcade mode](#home-and-
 
 ![In-game menu](docs/screenshots/ingame-menu.png)
 ![Display settings](docs/screenshots/display-menu.png)
+
+## KOF widescreen
+
+The King of Fighters games get a real widescreen picture: the game is patched in memory (your ROM set is never
+changed) so that stages, characters and effects use the whole 16:9 width instead of black bars. Choose it in
+the game's settings (*Game Settings → Widescreen*: off (4:3), 400 pixels, 16:9 (424) or 480 pixels); it plays
+in the interpreter, since the patched program no longer matches the translated one.
+
+### KOF '98 – done
+
+Built on the widescreen work of **[kof98recomp](https://github.com/danilopaulinodasilva/kof98recomp)** (MIT):
+its 52 program patches (stage layers, camera limits, stage corners) and its painted margin art for the stone
+backgrounds are the foundation. On top of that, this fork adds:
+
+- **Team mates, projectiles and effects** stay visible in the margins (the game culled every object past the
+  old 320-pixel edge)
+- **Stage edges** – far layers that run out of art at a stage end are filled; the China stage's boat moves
+  smoothly
+- **HUD to the edges** – the credits, the combo pop-ups ("RUSH n HITS", "COUNTER", "ADVANTAGE GIVEN") move to
+  the left and right edges, centred announcements stay put; the parked "WINNER" tag is hidden
+- **Menus, intro and win screens** – known full-screen backgrounds are mirrored or repeated into the margins,
+  or take your own painted art; effects that touch the edge (the intro's fire) are mirrored; the win screen's
+  slash is left alone and its white flash is continued along its own edges
+- **Your own art** – `kof-studio --art-template` exports any of these backgrounds as an indexed PNG
+  (`bg_<tile>.png`, the picture at X 80 with 80-pixel margins); paint the margins only, or the whole picture to
+  replace it, and put it in `assets\kof98\`
+- **HD win portraits** – a PNG (`assets\kof98\hd\portrait_<character>.png`, any size) replaces a character's
+  win portrait at 4× resolution, in its own proportions, with the team mates behind it kept as in the game
+- **Flicker to transparency** – objects the game shows every other frame (shadows, some projectiles) are drawn
+  see-through instead of flickering; shadow darkness adjustable (*Game Settings*)
+- **MP3 music** – replace any of the game's tunes with your own MP3s (`music\kof98\`)
+
+### KOF '94 – work in progress
+
+Stages are widened in fights: the stage layers get more columns, the tile streaming loads further out, and the
+camera limits move in, so all nine stages show art across the whole picture at both ends. Still to come, step
+by step: the team select and other screens, the HUD, shadows, MP3 music. Notes in
+[docs/KOF94-NOTES.md](docs/KOF94-NOTES.md).
+
+### KOF Studio
+
+`kof-studio.exe` (or *Open in KOF Studio* in a game's options) is a browser and editor for cartridge sets,
+made for KOF '98 first: characters with their animations and moves, sprites and palettes, sound effects,
+samples and music (with MP3 replacement), and edits saved as small mods applied on top of your set. See
+[docs/STUDIO.md](docs/STUDIO.md) and [docs/KOF98-DATA.md](docs/KOF98-DATA.md).
 
 ## Installation
 
@@ -178,6 +228,9 @@ project is not affiliated with or endorsed by SNK.
 Third-party components keep their own licences:
 
 - [neogeorecomp](https://github.com/sp00nznet/neogeorecomp) (68k → C translator, adapted) – MIT
+- [kof98recomp](https://github.com/danilopaulinodasilva/kof98recomp) (KOF '98 widescreen patches, margin art
+  in `assets/kof98/`) – MIT
+- [dr_mp3](https://github.com/mackron/dr_libs) (MP3 decoding for music replacement) – public domain / MIT-0
 - [Musashi](https://github.com/kstenerud/Musashi) (68000 interpreter) – MIT
 - [chips](https://github.com/floooh/chips) (Z80) – zlib
 - [ymfm](https://github.com/aaronsgiles/ymfm) (YM2610) – BSD-3-Clause

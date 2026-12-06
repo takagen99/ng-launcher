@@ -7,6 +7,7 @@
  *   $8400       SCB4  X */
 #include "ngcd.h"
 #include <string.h>
+#include <math.h>
 #include <stdlib.h>
 #include "m68k.h"
 static int watch_vram = -1;
@@ -184,7 +185,10 @@ static inline uint32_t darken(uint32_t c, int pct)
     return 0xFF000000u | r << 16 | g << 8 | b;
 }
 uint8_t  ngl_slot_hide[384];
+uint8_t  ngl_slot_bare[384];
 uint32_t ngl_fix_spread;
+int      ngl_fill_s0 = 0, ngl_fill_s1 = -1;
+static int fill_l[SCREEN_H], fill_r[SCREEN_H];   /* per line: the fill's first and last pixel in the 320 columns */
 
 /* copies of sprite columns asked for this frame, grouped by the sprite they copy */
 #define MAX_EXTRA 256
@@ -195,10 +199,13 @@ static void collect_extra(void)
 {
     NglExtraSprite got[MAX_EXTRA];
     ngl_hd.active = false;
+    ngl_hd.bx0 = 0x7FFF; ngl_hd.bx1 = -1; ngl_hd.by0 = 0x7FFF;
     if (ngl_frame_hook) ngl_frame_hook(ng->vram, ngl_screen_w);
     memset(ngl_slot_dx, 0, sizeof ngl_slot_dx);
     memset(ngl_slot_hide, 0, sizeof ngl_slot_hide);
+    memset(ngl_slot_bare, 0, sizeof ngl_slot_bare);
     ngl_fix_spread = 0;
+    ngl_fill_s0 = 0; ngl_fill_s1 = -1;
     int n = ngl_extend && ngl_screen_w > SCREEN_W ? ngl_extend(ng->vram, ngl_screen_w, got, MAX_EXTRA) : 0;
     if (n > MAX_EXTRA) n = MAX_EXTRA;
     int count[MAX_SPRITES + 1] = { 0 };
@@ -236,8 +243,19 @@ void video_render_line(int vpos, uint32_t *fb)
         while (crom_mask < crom_tiles) crom_mask <<= 1;
         crom_mask--;
         bool anim_off = ng->lspc_mode & 0x08;
+        /* STUDIO: HD picture: sprites behind it go to tline, the original picture's shape to pline; once its
+           slots are done, tline joins the line except where the original picture was opaque */
+        static uint16_t tline[512], tslot[512];
+        static uint8_t pline[512];
+        static int nocover = -1; if (nocover < 0) nocover = getenv("NGL_HD_NOCOVER") != NULL;
+        const bool hdsplit = !nocover && ngl_hd.active && ngl_hd.cover0 > 0 && ngl_hd.cover0 < ngl_hd.slot0;
+        bool merged = !hdsplit;
+        if (hdsplit) memset(tline, 0, sizeof tline);
+        if (ngl_hd.active) memset(pline, 0, sizeof pline);
+#define HD_MERGE() do { for (int i_ = 0; i_ < 512; i_++) if (tline[i_] && !pline[i_]) { line[i_] = tline[i_]; lslot[i_] = tslot[i_]; } merged = true; } while (0)
 
         for (int n = 1; n < MAX_SPRITES && drawn < max_per_line; n++) {
+            if (!merged && n > ngl_hd.slot1) HD_MERGE();
             uint16_t scb2 = vram[0x8000 + n], scb3 = vram[0x8200 + n], scb4 = vram[0x8400 + n];
             if (scb3 & 0x40) {
                 x = (x + zoom_x + 1) & 0x1FF;
@@ -265,8 +283,10 @@ void video_render_line(int vpos, uint32_t *fb)
                 if (invert) zline ^= 0xFF;
             }
             if (ngl_slot_hide[n]) continue;          /* a widescreen module hid it (counts as not drawn) */
-            if (ngl_hd.active && n >= ngl_hd.slot0 && n <= ngl_hd.slot1) continue;   /* an HD picture replaces it */
-            drawn++;
+            const bool portrait = ngl_hd.active && n >= ngl_hd.slot0 && n <= ngl_hd.slot1;
+            if (!portrait) drawn++;
+            uint16_t *dline = line, *dslot = lslot;  /* where this sprite's pixels go */
+            if (hdsplit && !portrait && n >= ngl_hd.cover0 && n < ngl_hd.slot0) { dline = tline; dslot = tslot; }
             uint8_t zy = ng->zoomy[zoom_y << 8 | zline];
             int tile_row = zy >> 4, pix_row = zy & 0xF;
             if (invert) { tile_row ^= 0x1F; pix_row ^= 0xF; }
@@ -291,13 +311,17 @@ void video_render_line(int vpos, uint32_t *fb)
             uint16_t pbase = (uint16_t)((attr >> 8) << 4);
             /* the sprite itself, then the copies a widescreen module asked for (same line of the same tiles) */
             for (int e = -1; e < (margin > 0 ? extra_at[n + 1] - extra_at[n] : 0); e++) {
+                if (e < 0 && ngl_slot_bare[n]) continue;
                 const NglExtraSprite *cp = e < 0 ? NULL : &extra[extra_at[n] + e];
                 bool hflip = (attr & 1) ^ (cp ? cp->flip : 0);
                 int ox = ((cp ? cp->x : x + ngl_slot_dx[n]) + margin) & 0x1FF;
                 if (cp && cp->art) {             /* margin art, drawn through palette RAM so it fades along */
                     const uint8_t *a = cp->art + (sline & 0x1FF) * 16;
                     uint16_t ab = (uint16_t)((cp->pal & 0xFF) << 4);
-                    for (int k = 0; k < 16; k++, ox++) if (a[k]) { line[ox & 0x1FF] = (uint16_t)(ab | a[k]) | 0x8000; lslot[ox & 0x1FF] = (uint16_t)n; }
+                    for (int k = 0; k < 16; k++, ox++) if (a[k]) {
+                        if (portrait) { pline[ox & 0x1FF] = 1; continue; }
+                        dline[ox & 0x1FF] = (uint16_t)(ab | a[k]) | 0x8000; dslot[ox & 0x1FF] = (uint16_t)n;
+                    }
                     continue;
                 }
                 for (int k = 0; k < 16; k++) {
@@ -305,9 +329,26 @@ void video_render_line(int vpos, uint32_t *fb)
                     if (!hzoom_mask[zoom_x][k]) continue;
                     int c = spr_pixel(td, sx, pix_row);
                     if (c && cp && cp->colour) c = cp->colour;
-                    if (c) { line[ox & 0x1FF] = (uint16_t)(pbase | c) | 0x8000; lslot[ox & 0x1FF] = (uint16_t)n; }
+                    if (c && portrait) pline[ox & 0x1FF] = 1;
+                    else if (c) { dline[ox & 0x1FF] = (uint16_t)(pbase | c) | 0x8000; dslot[ox & 0x1FF] = (uint16_t)n; }
                     ox++;
                 }
+            }
+        }
+        if (!merged) HD_MERGE();
+#undef HD_MERGE
+        if (ngl_fill_s1 >= ngl_fill_s0 && vpos >= FIRST_VIS_LINE && vpos < FIRST_VIS_LINE + SCREEN_H) {
+            int Lf = vpos - FIRST_VIS_LINE, l = -1, r = -1;
+            for (int i = margin; i < margin + SCREEN_W; i++)
+                if (line[i] && lslot[i] >= ngl_fill_s0 && lslot[i] <= ngl_fill_s1) { if (l < 0) l = i; r = i; }
+            fill_l[Lf] = l; fill_r[Lf] = r;
+        }
+        if (ngl_hd.active) {
+            int Lp = vpos - FIRST_VIS_LINE;
+            for (int i = 0; i < W; i++) if (pline[i]) {
+                if (i < ngl_hd.bx0) ngl_hd.bx0 = i;
+                if (i > ngl_hd.bx1) ngl_hd.bx1 = i;
+                if (Lp < ngl_hd.by0) ngl_hd.by0 = Lp;
             }
         }
         for (int i = 0; i < W; i++)
@@ -354,6 +395,20 @@ void video_render_line(int vpos, uint32_t *fb)
                 else solid = false;
             }
             if (margin > 0 && solid && !spread && (col == first || col == last - 1)) {
+                /* a band only: the next column in shows the same pixels on this line (a diagonal stroke ending at
+                   the edge, as the win screen's slash, would otherwise be smeared across the margin) */
+                int nc = col == first ? col + 1 : col - 1;
+                uint16_t ne = ng->vram[0x7000 + nc * 32 + row];
+                uint32_t ncode = ne & 0xFFF;
+                if (banked) {
+                    if (cart_fix_banktype == 1) ncode += 0x1000 * (gbank[(row - 2) & 31] ^ 3);
+                    else ncode += 0x1000 * (((ng->vram[0x7500 + ((row - 1) & 31) + 32 * (nc / 6)] >> (5 - (nc % 6)) * 2) & 3) ^ 3);
+                }
+                const uint8_t *ntd = &ng->fix[(ncode * 32) & fmask];
+                const uint16_t *npp = &pal[(ne >> 12) << 4];
+                bool band = true;
+                for (int k = 0; k < 8 && band; k++) band = npp[fix_pixel(ntd, k, py)] == pp[fix_pixel(td, k, py)] && fix_pixel(ntd, k, py);
+                if (!band) continue;
                 int from = col == first ? -margin : (col + 1) * 8, to = col == first ? col * 8 : SCREEN_W + margin;
                 for (int xx = from; xx < to; xx++) fr[xx] = color_lut[pp[fix_pixel(td, xx & 7, py)]];
             }
@@ -363,8 +418,8 @@ void video_render_line(int vpos, uint32_t *fb)
     int L = vpos - FIRST_VIS_LINE;
     /* HD picture: mark what lies above it (the fix layer, sprites after its slots) */
     if (ngl_hd.active && L >= ngl_hd.y && L < ngl_hd.y + ngl_hd.h && L >= 0 && L < SCREEN_H)
-        for (int x = ngl_hd.x; x < ngl_hd.x + ngl_hd.w; x++)
-            if (x >= 0 && x < W) ngl_hd_mask[L * W + x] = own[x] == 0xFFFE || (own[x] < 0x100 && lslot[x] > ngl_hd.slot1);
+        for (int x = 0; x < W; x++)            /* the whole width: the HD image may reach past its rectangle */
+            ngl_hd_mask[L * W + x] = own[x] == 0xFFFE || (own[x] < 0x100 && lslot[x] > ngl_hd.slot1);
 
     /* flicker to transparency (see above) */
     if (ngl_deflicker && L >= 0 && L < SCREEN_H) {
@@ -387,4 +442,35 @@ void video_render_line(int vpos, uint32_t *fb)
 
     if (ng->shadow)
         for (int x = 0; x < W; x++) fb[x] = (fb[x] >> 1 & 0x7F7F7F) | 0xFF000000u;
+
+    /* STUDIO: the last line: a solid fill continues into the margins. On each line it reaches the edge of the
+       320 columns, it goes on to where its own edge (a straight line fitted through the lines where that edge
+       lies inside the picture) crosses the line; without such lines, through the whole margin. */
+    if (L == SCREEN_H - 1 && margin > 0 && ngl_fill_s1 >= ngl_fill_s0) {
+        uint32_t *frame = fb - (size_t)(SCREEN_H - 1) * W;
+        for (int side = 0; side < 2; side++) {
+            const int *edge = side ? fill_r : fill_l, clip = side ? margin + SCREEN_W - 1 : margin;
+            double n = 0, sy = 0, sx = 0, syy = 0, sxy = 0;
+            for (int y = 0; y < SCREEN_H; y++)
+                if (edge[y] >= 0 && edge[y] != clip && edge[y] > margin && edge[y] < margin + SCREEN_W - 1) {
+                    n++; sy += y; sx += edge[y]; syy += (double)y * y; sxy += (double)y * edge[y];
+                }
+            double den = n * syy - sy * sy;
+            bool fit = n >= 8 && den > 0;
+            double q = fit ? (n * sxy - sy * sx) / den : 0, p = fit ? (sx - q * sy) / n : 0;
+            for (int y = 0; y < SCREEN_H; y++) {
+                if (edge[y] != clip) continue;
+                uint32_t c = frame[(size_t)y * W + clip];
+                if (!side) {
+                    int from = fit ? (int)floor(p + q * y + 0.5) : 0;
+                    if (from < 0) from = 0;
+                    for (int x = from; x < margin; x++) frame[(size_t)y * W + x] = c;
+                } else {
+                    int to = fit ? (int)floor(p + q * y + 0.5) : W - 1;
+                    if (to > W - 1) to = W - 1;
+                    for (int x = margin + SCREEN_W; x <= to; x++) frame[(size_t)y * W + x] = c;
+                }
+            }
+        }
+    }
 }

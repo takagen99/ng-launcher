@@ -296,6 +296,7 @@ void save_all()
     disk.input = cfg.input;
     disk.text_size = cfg.text_size;
     disk.frame_rate = cfg.frame_rate;
+    disk.widescreen = cfg.widescreen; disk.deflicker = cfg.deflicker; disk.shadow = cfg.shadow;   /* STUDIO */
     ngl::save_settings(disk);
     ngl::save_game_settings(game_name, game_title, gcfg);
 }
@@ -347,14 +348,14 @@ void ensure_tex(GLuint &tex, GLuint &fbo, int &cw, int &ch, int w, int h, bool l
 }
 
 /* target rectangle in the window (pixels, origin top left) */
-extern "C" { int ngl_present_scale = 1; }   /* STUDIO: hd.c hands over frames HD_SCALE times larger: geometry uses the game's size */
+extern "C" { int ngl_present_scale = 1; extern double ngl_pixel_aspect; }   /* STUDIO: hd.c hands over frames HD_SCALE times larger: geometry uses the game's size */
 
 void target_rect(int dw, int dh, int w, int h, int &x, int &y, int &rw, int &rh)
 {
     w /= ngl_present_scale; h /= ngl_present_scale;
     /* STUDIO: "4:3" means the console's pixel shape: a widescreen picture keeps it and gets wider */
     double ar = cfg.aspect == ngl::ASPECT_4_3 ? 4.0 / 3.0 * w / 320.0 : (double)w / h;
-    if (cfg.aspect == ngl::ASPECT_STRETCH) { x = 0; y = 0; rw = dw; rh = dh; return; }
+    if (cfg.aspect == ngl::ASPECT_STRETCH) { x = 0; y = 0; rw = dw; rh = dh; ngl_pixel_aspect = (double)rw / w / ((double)rh / h); return; }
     if (cfg.scale_mode == ngl::SCALE_INTEGER && dh >= h) {
         int k = dh / h;
         while (k > 1 && (int)std::lround(k * h * ar) > dw) k--;
@@ -366,6 +367,7 @@ void target_rect(int dw, int dh, int w, int h, int &x, int &y, int &rw, int &rh)
         if (rw > dw) { rw = dw; rh = (int)std::lround(dw / ar); }
     }
     x = (dw - rw) / 2; y = (dh - rh) / 2;
+    if (rw > 0 && rh > 0) ngl_pixel_aspect = (double)rw / w / ((double)rh / h);   /* STUDIO: for hd.c */
 }
 
 void draw_picture(const uint32_t *fb, int w, int h)
