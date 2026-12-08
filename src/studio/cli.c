@@ -44,7 +44,7 @@ int studio_cli(int argc, char **argv)
         if (argv[i][0] != '-') { set = argv[i]; break; }
     for (int i = 1; i < argc; i++)
         if (!strncmp(argv[i], "--scan-sounds", 13) || !strncmp(argv[i], "--export-", 9) || !strcmp(argv[i], "--shot") ||
-            !strcmp(argv[i], "--list-sounds") || !strcmp(argv[i], "--trace") || !strcmp(argv[i], "--disasm") || !strcmp(argv[i], "--k98") || !strcmp(argv[i], "--art-template") || !strcmp(argv[i], "--extract-portraits") || !strcmp(argv[i], "--snd-seq") || !strcmp(argv[i], "--watch-writes") || !strcmp(argv[i], "--sample-test") || !strcmp(argv[i], "--mod-test"))
+            !strcmp(argv[i], "--list-sounds") || !strcmp(argv[i], "--trace") || !strcmp(argv[i], "--disasm") || !strcmp(argv[i], "--pal-find") || !strcmp(argv[i], "--k98") || !strcmp(argv[i], "--art-template") || !strcmp(argv[i], "--extract-portraits") || !strcmp(argv[i], "--snd-seq") || !strcmp(argv[i], "--watch-writes") || !strcmp(argv[i], "--sample-test") || !strcmp(argv[i], "--mod-test"))
             action = true;
     if (!action) return -1;
     for (int i = 1; i < argc; i++) {
@@ -152,6 +152,21 @@ int studio_cli(int argc, char **argv)
                 free(img);
             }
             i++;
+        } else if (!strcmp(a, "--pal-find")) {               /* --pal-find (after --shot): each palette in use, found in the P-ROM */
+            const uint16_t *pal = ng->pal[ng->pal_bank];
+            for (int p = 0; p < 256; p++) {
+                int nz = 0;
+                for (int c = 1; c < 16; c++) nz += pal[p * 16 + c] != pal[p * 16 + 1];
+                if (nz < 3) continue;                        /* empty or one colour */
+                uint8_t want[32];
+                for (int c = 0; c < 16; c++) { want[c * 2] = (uint8_t)(pal[p * 16 + c] >> 8); want[c * 2 + 1] = (uint8_t)pal[p * 16 + c]; }
+                printf("palette %02X:", p);
+                int hits = 0;
+                for (uint32_t a2 = 0; a2 + 32 <= ng->prom_size && hits < 6; a2 += 2)
+                    if (!memcmp(ng->prom + a2 + 2, want + 2, 30)) { printf(" %06X", a2); hits++; }   /* (colour 0 may differ) */
+                printf(hits ? "\n" : " -\n");
+            }
+            continue;
         } else if (!strcmp(a, "--disasm")) {                 /* --disasm START:COUNT (68000 addresses, bank 0 mapped) */
             unsigned st, cnt;
             if (sscanf(v, "%x:%u", &st, &cnt) == 2) {

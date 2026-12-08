@@ -10,6 +10,7 @@ typedef struct {
     int  (*extend)(const uint16_t *vram, int screen_w, NglExtraSprite *out, int max);   /* margin copies */
     void (*frame)(const uint16_t *vram, int screen_w);   /* every frame at any width (HD pictures) */
     int  shadow_palette;                              /* flickering shadows, -1 none */
+    bool no_deflicker;                                /* flicker to transparency misreads this game (palette flashes) */
 } WideModule;
 
 extern const WideModule wide_kof98, wide_kof94;

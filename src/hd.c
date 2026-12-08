@@ -76,6 +76,9 @@ static uint32_t *png_load(const char *path, int *w, int *h)
     return out;
 }
 
+/* STUDIO: for others (present.cpp's side art): a PNG as ARGB, malloc'ed; NULL if it cannot be read */
+uint32_t *ngl_png_load(const char *path, int *w, int *h) { return png_load(path, w, h); }
+
 /* ---------- the image, scaled once to the size it is drawn at ------------------------------------------------ */
 static struct { char path[1100]; uint32_t *src; int sw, sh; uint32_t *scaled; int w, h; bool failed; } img;
 

@@ -168,9 +168,11 @@ int16_t  ngl_slot_dx[384];
    some projectiles). Per pixel, the palette on top in the last frames is kept: a pixel that goes A-B-A is a
    flickering object and is shown as the mix of the two frames; pixels of the shadow palette darken instead. */
 int      ngl_deflicker = 1;
+int      ngl_deflicker_game = 1;
 int      ngl_shadow_palette = -1;        /* set by a game module (KOF98: $FE), -1 none */
 int      ngl_shadow_strength = 50;       /* percent of black under a shadow */
 static uint16_t own_h1[MAX_SCREEN_W * SCREEN_H], own_h2[MAX_SCREEN_W * SCREEN_H];
+static uint8_t  idx_h1[MAX_SCREEN_W * SCREEN_H];   /* the colour's index in its palette a frame ago */
 static uint32_t raw_h1[MAX_SCREEN_W * SCREEN_H];
 static int hist_w;
 
@@ -186,6 +188,8 @@ static inline uint32_t darken(uint32_t c, int pct)
 }
 uint8_t  ngl_slot_hide[384];
 uint8_t  ngl_slot_bare[384];
+uint32_t ngl_hide_tile_lo, ngl_hide_tile_hi;
+uint32_t ngl_slot_rowmask[384];
 uint32_t ngl_fix_spread;
 int      ngl_fill_s0 = 0, ngl_fill_s1 = -1;
 static int fill_l[SCREEN_H], fill_r[SCREEN_H];   /* per line: the fill's first and last pixel in the 320 columns */
@@ -204,6 +208,8 @@ static void collect_extra(void)
     memset(ngl_slot_dx, 0, sizeof ngl_slot_dx);
     memset(ngl_slot_hide, 0, sizeof ngl_slot_hide);
     memset(ngl_slot_bare, 0, sizeof ngl_slot_bare);
+    ngl_hide_tile_lo = ngl_hide_tile_hi = 0;
+    memset(ngl_slot_rowmask, 0, sizeof ngl_slot_rowmask);
     ngl_fix_spread = 0;
     ngl_fill_s0 = 0; ngl_fill_s1 = -1;
     int n = ngl_extend && ngl_screen_w > SCREEN_W ? ngl_extend(ng->vram, ngl_screen_w, got, MAX_EXTRA) : 0;
@@ -227,7 +233,8 @@ void video_render_line(int vpos, uint32_t *fb)
     for (int x = 0; x < W; x++) fb[x] = back;
     if (!ng->video_enable) return;
     static uint16_t own[512];                 /* palette of the top sprite pixel, $FFFF none, $FFFE fix */
-    for (int x = 0; x < W; x++) own[x] = 0xFFFF;
+    static uint8_t pidx[512];                 /* STUDIO: and its colour's index in that palette */
+    for (int x = 0; x < W; x++) { own[x] = 0xFFFF; pidx[x] = 0xFF; }
 
     /* 16-bit line buffer with palette index (0 = empty), indexed by screen column, 512 wide because sprite X
        wraps at 512: the left margin shows the X values just below 512 */
@@ -295,6 +302,8 @@ void video_render_line(int vpos, uint32_t *fb)
             uint16_t lo = vram[n * 64 + tile_row * 2];
             uint16_t attr = vram[n * 64 + tile_row * 2 + 1];
             uint32_t tile = lo | (uint32_t)(attr & 0xF0) << 12;
+            if (tile >= ngl_hide_tile_lo && tile < ngl_hide_tile_hi) continue;   /* STUDIO: left out */
+            if (ngl_slot_rowmask[n] >> tile_row & 1) continue;
             if (!anim_off) {
                 if (attr & 0x08) tile = (tile & ~7u) | (anim & 7);
                 else if (attr & 0x04) tile = (tile & ~3u) | (anim & 3);
@@ -322,6 +331,13 @@ void video_render_line(int vpos, uint32_t *fb)
                         if (portrait) { pline[ox & 0x1FF] = 1; continue; }
                         dline[ox & 0x1FF] = (uint16_t)(ab | a[k]) | 0x8000; dslot[ox & 0x1FF] = (uint16_t)n;
                     }
+                    continue;
+                }
+                if (cp && cp->colour == 0xFF) {    /* STUDIO: the tile's main colour across the 16 pixels */
+                    int count[16] = { 0 }, dom = 0;
+                    for (int yy = 0; yy < 16; yy++) for (int k = 0; k < 16; k++) count[spr_pixel(td, k, yy)]++;   /* (the tile's: no streaks) */
+                    for (int k = 1; k < 16; k++) if (count[k] > count[dom] || !dom) dom = count[k] ? k : dom;
+                    if (dom) for (int k = 0; k < 16; k++, ox++) { dline[ox & 0x1FF] = (uint16_t)(pbase | dom) | 0x8000; dslot[ox & 0x1FF] = (uint16_t)n; }
                     continue;
                 }
                 for (int k = 0; k < 16; k++) {
@@ -352,7 +368,7 @@ void video_render_line(int vpos, uint32_t *fb)
             }
         }
         for (int i = 0; i < W; i++)
-            if (line[i]) { fb[i] = color_lut[pal[line[i] & 0xFFF]]; own[i] = (uint16_t)((line[i] & 0xFFF) >> 4); }
+            if (line[i]) { fb[i] = color_lut[pal[line[i] & 0xFFF]]; own[i] = (uint16_t)((line[i] & 0xFFF) >> 4); pidx[i] = (uint8_t)(line[i] & 15); }
     }
 
     if (!ng->fix_disable) {
@@ -422,21 +438,55 @@ void video_render_line(int vpos, uint32_t *fb)
             ngl_hd_mask[L * W + x] = own[x] == 0xFFFE || (own[x] < 0x100 && lslot[x] > ngl_hd.slot1);
 
     /* flicker to transparency (see above) */
-    if (ngl_deflicker && L >= 0 && L < SCREEN_H) {
+    if (ngl_deflicker && ngl_deflicker_game && L >= 0 && L < SCREEN_H) {
         if (hist_w != W) {                    /* new width: no history yet */
             memset(own_h1, 0xFF, sizeof own_h1); memset(own_h2, 0xFF, sizeof own_h2); hist_w = W;
         }
         uint16_t *h1 = own_h1 + L * W, *h2 = own_h2 + L * W;
         uint32_t *r1 = raw_h1 + L * W;
+        uint8_t *i1 = idx_h1 + L * W;
         for (int x = 0; x < W; x++) {
             uint16_t o0 = own[x], o1 = h1[x], o2 = h2[x];
             uint32_t cur = fb[x];
-            if (o0 == o2 && o1 != o0 && (o0 < 0x100 || o1 < 0x100)) {
+            /* (a palette flash - the same art in another palette every other frame, as KOF94's MAX mode - keeps
+               the colour index: not flicker) */
+            if (o0 == o2 && o1 != o0 && (o0 < 0x100 || o1 < 0x100) && pidx[x] != i1[x]) {
                 if ((int)o0 == ngl_shadow_palette) fb[x] = darken(r1[x], ngl_shadow_strength);
                 else if ((int)o1 == ngl_shadow_palette) fb[x] = darken(cur, ngl_shadow_strength);
                 else fb[x] = mix50(cur, r1[x]);
             }
-            h2[x] = o1; h1[x] = o0; r1[x] = cur;
+            h2[x] = o1; h1[x] = o0; r1[x] = cur; i1[x] = pidx[x];
+        }
+    }
+
+    /* STUDIO: lines the game fills with one colour across its 320 columns, 8 or more alike in a row (letterbox
+       bars closing in, a flash; not a single line of a picture), have that colour in the margins too, whatever
+       they are drawn with: each line's colour is noted here, the margins filled on the last line */
+    static uint32_t solid_c[SCREEN_H], solid_b[SCREEN_H];
+    static bool solid_l[SCREEN_H];
+    if (margin > 0 && L >= 0 && L < SCREEN_H) {
+        uint32_t c = fb[margin];
+        bool solid = true;
+        for (int x = margin + 1; x < margin + SCREEN_W && solid; x++) solid = fb[x] == c;
+        solid_l[L] = solid; solid_c[L] = c; solid_b[L] = back;
+        if (L == SCREEN_H - 1) {
+            uint32_t *frame = fb - (size_t)(SCREEN_H - 1) * W;
+            for (int y = 0; y < SCREEN_H;) {
+                int e = y;
+                if (solid_l[y]) while (e + 1 < SCREEN_H && solid_l[e + 1] && solid_c[e + 1] == solid_c[y]) e++;
+                if (solid_l[y] && e - y + 1 >= 8)
+                    for (int yy = y; yy <= e; yy++) {
+                        uint32_t *row = frame + (size_t)yy * W;
+                        bool plain_l = true, plain_r = true;  /* (only a margin nothing is drawn in, the backdrop:
+                                                                  not the credits moved to the edges, nor a picture
+                                                                  continued there) */
+                        for (int x = 0; x < margin && plain_l; x++) plain_l = row[x] == solid_b[yy];
+                        for (int x = margin + SCREEN_W; x < W && plain_r; x++) plain_r = row[x] == solid_b[yy];
+                        if (plain_l) for (int x = 0; x < margin; x++) row[x] = solid_c[yy];
+                        if (plain_r) for (int x = margin + SCREEN_W; x < W; x++) row[x] = solid_c[yy];
+                    }
+                y = e + 1;
+            }
         }
     }
 

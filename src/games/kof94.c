@@ -13,7 +13,7 @@
  *   - one window column is re-streamed every frame ($1C7E), for the columns the stage-start fill and the
  *     vertical streaming leave out,
  *   - the camera's limits (and the parallax layers') move inwards by the margin on both sides,
- *   - outside fights, sprites wholly beyond the original picture (which a 4:3 screen never showed) are hidden.
+ *   - menu pictures (layers without a map, e.g. the team select) are drawn as on the board, unwidened.
  * The routines live in unused, zero-filled P-ROM near the end of the first MB. On with the Widescreen setting;
  * still to do (step by step, docs/KOF94-NOTES.md): the other screens, the text rows. NGL_KOF94_SHIFT=L, NGL_KOF94_COLS=N,
  * NGL_KOF94_CAMLEFT=hex and NGL_KOF94_NOREFRESH are for investigation. */
@@ -23,6 +23,7 @@
 #include <string.h>
 #include <strings.h>
 
+static int g_add, g_shift;   /* the columns added to a widened layer, and its first column's shift (kof94_patch) */
 static bool kof94_match(const char *set) { return !strcasecmp(set, "kof94"); }
 
 static void put(uint32_t a, const uint8_t *b, size_t n)
@@ -67,6 +68,7 @@ static bool kof94_patch(const char *set, int width)
      * (they have 11-22 or 32): the routines below recognise a widened layer by it (+$60), and by being unzoomed
      * (+$68 = $FF), and leave every other layer as it was */
     const int add = cols - 22;
+    g_add = add; g_shift = L;
     int n = 0;
     for (uint32_t a = 0; a + 6 <= 0x100000 && a + 6 <= ng->prom_size; a += 2) {
         const uint8_t *q = ng->prom + a;
@@ -182,17 +184,125 @@ static bool kof94_patch(const char *set, int width)
     put(t6, r6, 54);
     uint8_t jc[6] = { 0x4E, 0xF9, (uint8_t)(t6 >> 24), (uint8_t)(t6 >> 16), (uint8_t)(t6 >> 8), (uint8_t)t6 };
     put(0x35BD2, jc, sizeof jc);
+
+    /* the fighters may go into the margins. $28B8 and $2916 keep a fighter between the camera + 43 and + 277 (the
+     * board's picture less a border): bsr $28AA with D1 = 43, D2 = 234, then the place at the camera + 43 or
+     * + 277; the camera follows ($36720, $36916: twice each, a fighter outside the camera + 80 ... + 240 moves it).
+     * Both ranges widen by the margin on each side, so the fighters stop as far from the wide picture's edges as
+     * they did from the board's. Each instruction is checked before it is changed. */
+    {
+        const int m = margin;
+        struct { uint32_t at; uint16_t op, orig; int value; } fix[] = {
+            { 0x28C8, 0x323C, 0x002B, 43 - m },  { 0x28CC, 0x343C, 0x00EA, 234 + 2 * m },
+            { 0x28EE, 0x0640, 0x002B, 43 - m },  { 0x2904, 0x0640, 0x0115, 277 + m },
+            { 0x2926, 0x323C, 0x002B, 43 - m },  { 0x292A, 0x343C, 0x00EA, 234 + 2 * m },
+            { 0x2948, 0x0640, 0x002B, 43 - m },  { 0x2958, 0x0640, 0x0115, 277 + m },
+            { 0x36740, 0x323C, 0x0050, 80 - m }, { 0x36744, 0x343C, 0x00A0, 160 + 2 * m },
+            { 0x36776, 0x323C, 0x0050, 80 - m }, { 0x3677A, 0x343C, 0x00A0, 160 + 2 * m },
+            { 0x36932, 0x323C, 0x0050, 80 - m }, { 0x36936, 0x343C, 0x00A0, 160 + 2 * m },
+            { 0x36968, 0x323C, 0x0050, 80 - m }, { 0x3696C, 0x343C, 0x00A0, 160 + 2 * m },
+        };
+        bool ok = !getenv("NGL_KOF94_EDGES");     /* (NGL_KOF94_EDGES=1: keep the board's edges, for comparison) */
+        for (size_t i = 0; i < sizeof fix / sizeof *fix && ok; i++)
+            ok = rd16(ng->prom + fix[i].at) == fix[i].op && rd16(ng->prom + fix[i].at + 2) == fix[i].orig;
+        if (ok)
+            for (size_t i = 0; i < sizeof fix / sizeof *fix; i++) {
+                uint8_t v[2] = { (uint8_t)((uint16_t)fix[i].value >> 8), (uint8_t)fix[i].value };
+                put(fix[i].at + 2, v, 2);
+            }
+        else port_log("kof94: the fighters keep the board's screen edges\n");
+    }
     port_log("kof94: %d stage layers widened by %d columns, shifted %d columns left (work in progress)\n", n, add, L);
     return n > 0;
 }
 
-/* Outside fights the screens are drawn for 320 pixels, and sprites parked just beyond the right edge (the team
- * select's logo and globe continue there) would show in the margins: a sprite column wholly at X 320-495 is
- * hidden, unless a widened stage layer is being drawn (a fight, where fighters and effects may stand in the
- * margins). */
+/* Far planes. On a stage's ends the layers behind must keep to their own art, as everything else does (the idea
+ * behind cps2recomp's far planes, fight/wide_ends.h: a plane slower than the camera has art for the board's camera
+ * range only). KOF94 moves its far layer with the parallax position $1050 (A5 = $108000), whose limits our
+ * routine at $35B3A already moves in by the margin; but when the camera stops at a limit the stage drives that
+ * layer to targets of its own, $5018 (left) and $5014 (right), set by each stage's code, which knew nothing of
+ * the margin: the layer then jumped back out to the old ends and the margins showed past its art. Those two are
+ * moved in by the same margin + 8 here, in C, whenever a stage has just set them. */
+static uint32_t rd32w(uint32_t a) { const uint8_t *p = ng->ram + a; return (uint32_t)p[0] << 24 | p[1] << 16 | p[2] << 8 | p[3]; }
+static void wr32w(uint32_t a, uint32_t v) { uint8_t *p = ng->ram + a; p[0] = (uint8_t)(v >> 24); p[1] = (uint8_t)(v >> 16); p[2] = (uint8_t)(v >> 8); p[3] = (uint8_t)v; }
+
+static void kof94_far_planes(int margin)
+{
+    static uint32_t mine[2];                  /* the values as we last left them */
+    static const uint32_t at[2] = { 0x108000 + 0x5018, 0x108000 + 0x5014 };
+    const int m = margin + 8;
+    for (int i = 0; i < 2; i++) {
+        uint32_t v = rd32w(at[i]);
+        if (v == mine[i]) continue;          /* unchanged since we moved it */
+        if (v) v = i == 0 ? v + ((uint32_t)m << 16) : v - ((uint32_t)m << 16);
+        wr32w(at[i], v);
+        mine[i] = v;
+        if (getenv("NGL_WIDE_DEBUG")) port_log("kof94: far layer %s target %d\n", i ? "right" : "left", (int)(v >> 16));
+    }
+}
+
+/* A menu's picture (the team select's background: one picture of 320 columns, its halves, watermark and logo
+ * all of its own tiles; nothing in it repeats) is continued into the margins as KOF98's menus are: with its own
+ * sprite columns, mirrored at each edge: its outermost column, back and forth (the next ones already hold the
+ * flags panel's border, which would show in the margin), so
+ * the blue half goes on to the left and the red half to the right. Only a picture with art in all of its 20
+ * columns (the background, not a panel, the globe or a fighter), only outside fights (a stage can have a
+ * layer without a map too). A painted margin (an art template, as KOF98's stones) can replace this later. */
+/* two sprite columns with the same tiles and palettes */
+static bool same_column(const uint16_t *vram, int a, int b, int rows)
+{
+    if (rows > 32) rows = 32;
+    for (int r = 0; r < rows; r++)
+        if (vram[a * 64 + r * 2] != vram[b * 64 + r * 2] || vram[a * 64 + r * 2 + 1] != vram[b * 64 + r * 2 + 1]) return false;
+    return true;
+}
+
+static int menu_extend(const uint16_t *vram, int base, int first, int cols, const int *sx, const int *srows, int margin,
+                       bool only_bands, NglExtraSprite *out, int n_out, int max)
+{
+    if (margin <= 0) return n_out;
+    int at[20];                                         /* the slot drawn at each of the picture's 20 columns */
+    for (int k = 0; k < 20; k++) at[k] = -1;
+    for (int i = 0; i < cols && i < 32; i++) {
+        int n = base + ((first - base + i) & 31);
+        if (n < 1 || n >= 381 || !srows[n]) continue;
+        int x = sx[n] >= 448 ? sx[n] - 512 : sx[n];
+        if (x >= 0 && x < SCREEN_W && (x & 15) == 0) at[x >> 4] = n;
+    }
+    /* only the background: a picture with art in every one of the 20 columns (not a panel, the globe, a fighter) */
+    for (int k = 0; k < 20; k++) {
+        if (at[k] < 0) return n_out;
+        int rows = srows[at[k]] > 32 ? 32 : srows[at[k]], filled = 0;
+        for (int r = 0; r < rows; r++) filled += vram[at[k] * 64 + r * 2] != 0;
+        if (filled * 2 < rows) return n_out;
+    }
+    /* during a fight only a band: all 20 columns alike (the continue screen's black bars over the stage) */
+    if (only_bands)
+        for (int k = 1; k < 20; k++)
+            for (int r = 0; r < srows[at[0]] && r < 32; r++)
+                if (vram[at[k] * 64 + r * 2] != vram[at[0] * 64 + r * 2] || vram[at[k] * 64 + r * 2 + 1] != vram[at[0] * 64 + r * 2 + 1])
+                    return n_out;
+    for (int c = 1; 16 - 16 * c > -margin && n_out < max; c++) {          /* the left margin */
+        int n = at[0];                                  /* its edge column, mirrored back and forth */
+        int i = (c - 1) % 2;
+        NglExtraSprite *e = &out[n_out++];
+        memset(e, 0, sizeof *e);
+        e->slot = (uint16_t)n; e->flip = i == 0; e->x = (uint16_t)((-16 * c) & 0x1FF);
+    }
+    for (int c = 1; SCREEN_W + 16 * (c - 1) < SCREEN_W + margin && n_out < max; c++) {   /* the right margin */
+        int n = at[19];
+        int i = (c - 1) % 2;
+        NglExtraSprite *e = &out[n_out++];
+        memset(e, 0, sizeof *e);
+        e->slot = (uint16_t)n; e->flip = i == 0; e->x = (uint16_t)((SCREEN_W + 16 * (c - 1)) & 0x1FF);
+    }
+    return n_out;
+}
+
 static int kof94_extend(const uint16_t *vram, int screen_w, NglExtraSprite *out, int max)
 {
-    (void)screen_w; (void)out; (void)max;
+    const int margin = (screen_w - SCREEN_W) / 2;
+    int n_out = 0;
     static int sx[381], sy[381], srows[381];
     int x = 0, y = 0, rows = 0, zx = 15;
     for (int n = 1; n < 381; n++) {
@@ -204,18 +314,113 @@ static int kof94_extend(const uint16_t *vram, int screen_w, NglExtraSprite *out,
     }
     /* a fight: a widened stage layer is being drawn. Its object (work RAM, $100 apart, at $xx7C: $10907C...)
        has +$68 = $FF and +$60 = 23-31, and the drawing routine's column refresh (t5) counts +$FF every frame */
-    static uint8_t last[0x30];
-    bool fight = false;
-    for (int k = 0; k < 0x30; k++) {
-        const uint8_t *o = ng->ram + 0x108000 + k * 0x100 + 0x7C;
-        bool wide = o[0x68] == 0xFF && o[0x60] >= 23 && o[0x60] <= 31;
-        if (wide && o[0xFF] != last[k]) fight = true;
-        last[k] = o[0xFF];
+    if (getenv("NGL_SPR_DUMP")) {                 /* investigation: the sprites of the last frame, to a file */
+        char dp[600]; snprintf(dp, sizeof dp, getenv("NGL_SPR_DUMP"), (unsigned long long)ng->frame);
+        FILE *df = fopen(dp, "w");
+        if (df) {
+            for (int n = 1; n < 381; n++) if (srows[n]) {
+                fprintf(df, "spr %3d x %3d y %3d rows %2d:", n, sx[n], sy[n], srows[n]);
+                for (int r = 0; r < srows[n] && r < 32; r++)
+                    fprintf(df, " %05X", (unsigned)(vram[n * 64 + r * 2] | (vram[n * 64 + r * 2 + 1] & 0xF0) << 12));
+                fputc(10, df);
+            }
+            fclose(df);
+        }
     }
-    if (fight) return 0;
-    for (int n = 1; n < 381; n++)
-        if (srows[n] && sx[n] >= SCREEN_W && sx[n] <= 0x200 - 16 - 1) ngl_slot_hide[n] = 1;
-    return 0;
+    if (getenv("NGL_KOF94_LAYERS")) {           /* investigation: the stage layer objects, every frame */
+        for (int k = 0; k < 0x30; k++) {
+            const uint8_t *o = ng->ram + 0x108000 + k * 0x100 + 0x7C;
+            if (!o[0x60] || o[0x60] > 32) continue;
+            uint32_t map = (uint32_t)o[0x74] << 24 | o[0x75] << 16 | o[0x76] << 8 | o[0x77];
+            port_log("layer %06X cols %2d zoom %02X slot %3d first %3d scroll %5d y %5d x18 %5d map %06X w %d h? %d routine %06X frame %llu\n", 0x108000 + k * 0x100 + 0x7C,
+                     o[0x60], o[0x68], (o[0x6A] << 8 | o[0x6B]), (o[0x6C] << 8 | o[0x6D]), (int16_t)(o[0x78] << 8 | o[0x79]),
+                     (int16_t)(o[0x7C] << 8 | o[0x7D]), (int16_t)(o[0x18] << 8 | o[0x19]), map,
+                     map < 0x100000 ? ng->ram[map] : -1, map < 0x100000 ? ng->ram[map + 1] : -1,
+                     (unsigned)((uint32_t)o[0] << 24 | o[1] << 16 | o[2] << 8 | o[3]), (unsigned long long)ng->frame);
+        }
+    }
+    /* A menu's picture (the team select's) is a layer without a map (+$74 = 0): loaded once, never scrolled, and
+       usually painted for the board's 320 columns only. Widened, its extra columns showed its own art again (the
+       globe and logo repeated): those are hidden, the others kept; the margins get the picture's own
+       continuation (menu_extend). Stage layers (with a map) are left alone. */
+    /* a fight (or How to Play, which plays on a stage): a widened stage layer - one with a map - is in use; from
+       the first frame of a round, so that a stage's own layers without a map are never taken for a menu's */
+    bool fight = false;
+    for (int k = 0; k < 0x30 && !fight; k++) {
+        const uint8_t *o = ng->ram + 0x108000 + k * 0x100 + 0x7C;
+        fight = o[0x68] == 0xFF && o[0x60] >= 23 && o[0x60] <= 31 && (o[0x74] | o[0x75] | o[0x76] | o[0x77]) &&
+                (o[0] | o[1] | o[2] | o[3]);
+    }
+    for (int k = 0; k < 0x30; k++) {
+        uint8_t *o = ng->ram + 0x108000 + k * 0x100 + 0x7C;
+        if (o[0x68] != 0xFF || !o[0x60] || o[0x60] > 32) continue;
+        if (o[0x74] | o[0x75] | o[0x76] | o[0x77]) continue;          /* a map: a stage layer */
+        if (!(o[0] | o[1] | o[2] | o[3])) continue;                    /* no routine: not in use */
+        int base = o[0x6A] << 8 | o[0x6B];
+        if (base < 1 || base + 32 > 381) continue;
+        if (fight) {                                    /* a band over the stage only; the layer left as it is */
+            n_out = menu_extend(vram, base, o[0x6C] << 8 | o[0x6D], o[0x60], sx, srows, margin, true, out, n_out, max);
+            continue;
+        }
+        int first = o[0x6C] << 8 | o[0x6D];
+        int cols = o[0x60];
+        /* widened like every layer, it draws g_add columns past its own count (from its first, +$6C, in its ring of
+           32). Where its art goes on there (an intro's picture: Daimon's arm) they stay; where it does not, they
+           show the ring wrapped round to the start of its art (the globe again) or nothing but one filler tile:
+           those are hidden, column by column */
+        if (g_add > 0 && cols >= 23 && cols <= 31) {
+            int own = cols - g_add;
+            for (int i = own; i < cols; i++) {
+                int n = base + ((first - base + i) & 31), m = base + ((first - base + i - own) & 31);
+                if (n < 1 || n >= 381 || !srows[n]) continue;
+                bool filler = true;                     /* one tile (or none) all the way down */
+                for (int r = 1; r < srows[n] && r < 32 && filler; r++)
+                    filler = vram[n * 64 + r * 2] == vram[n * 64] && vram[n * 64 + r * 2 + 1] == vram[n * 64 + 1];
+                if (filler || same_column(vram, n, m, srows[n])) ngl_slot_hide[n] = 1;
+            }
+        }
+        /* the team select's logo ("The King of Fighters '94") is left out, as asked: it shares this layer with the
+           globe's land; its tiles ($03E40-$03E66 and the outline drawn with them) are those in its palettes */
+        {
+            uint8_t logo_pal[4]; int npal = 0;
+            bool land = false, own = false;            /* (own: the layer's first column is the logo's or land's) */
+            for (int r = 0; r < srows[first] && r < 32 && first > 0 && first < 381; r++) {
+                uint32_t t = vram[first * 64 + r * 2] | (uint32_t)(vram[first * 64 + r * 2 + 1] & 0xF0) << 12;
+                own |= (t >= 0x04200 && t < 0x04245) || (t >= 0x03E40 && t < 0x03E67);
+            }
+            for (int i = 0; i < 32 && own; i++)
+                for (int r = 0; r < srows[base + i] && r < 32; r++) {
+                    int n = base + i;
+                    uint32_t t = vram[n * 64 + r * 2] | (uint32_t)(vram[n * 64 + r * 2 + 1] & 0xF0) << 12;
+                    uint8_t pl = (uint8_t)(vram[n * 64 + r * 2 + 1] >> 8);
+                    land |= t >= 0x04200 && t < 0x04245;
+                    if (t >= 0x03E40 && t < 0x03E67) {
+                        bool seen = false;
+                        for (int q = 0; q < npal; q++) seen |= logo_pal[q] == pl;
+                        if (!seen && npal < 4) logo_pal[npal++] = pl;
+                    }
+                }
+            if (own && npal && land)                  /* not the land's, or in the logo's palettes */
+                for (int i = 0; i < 32; i++)
+                    for (int r = 0; r < srows[base + i] && r < 32; r++) {
+                        int n = base + i;
+                        uint32_t t = vram[n * 64 + r * 2] | (uint32_t)(vram[n * 64 + r * 2 + 1] & 0xF0) << 12;
+                        uint8_t pl = (uint8_t)(vram[n * 64 + r * 2 + 1] >> 8);
+                        if (!t) continue;
+                        bool hide = !(t >= 0x04200 && t < 0x04245);
+                        for (int q = 0; q < npal; q++) hide |= logo_pal[q] == pl;
+                        if (hide) ngl_slot_rowmask[n] |= 1u << r;
+                    }
+        }
+        n_out = menu_extend(vram, base, first, cols, sx, srows, margin, false, out, n_out, max);
+    }
+    if (getenv("NGL_HIDE_SLOTS")) {            /* investigation: NGL_HIDE_SLOTS=a-b hides those sprite slots */
+        int h0 = 0, h1 = -1;
+        sscanf(getenv("NGL_HIDE_SLOTS"), "%d-%d", &h0, &h1);
+        for (int n = h0; n <= h1 && n < 381; n++) if (n > 0) ngl_slot_hide[n] = 1;
+    }
+    kof94_far_planes(margin);
+    return n_out;
 }
 
 const WideModule wide_kof94 = {

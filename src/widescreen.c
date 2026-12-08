@@ -38,6 +38,7 @@ void game_features_setup(const char *set)
 {
     const WideModule *m = find_module(set);
     ngl_shadow_palette = m ? m->shadow_palette : -1;
+    ngl_deflicker_game = !(m && m->no_deflicker);
     ngl_frame_hook = m ? m->frame : NULL;
 }
 

@@ -567,6 +567,40 @@ static void kof98_patch_cull(int margin)
     memcpy(ng->prom + site, call, sizeof call); memcpy(ng->ram + site, call, sizeof call);
 }
 
+/* STUDIO: the fighters may go into the margins. The routine at $090D42 (kof98h; $090E10 in kof98) keeps a fighter
+ * between the camera ($3084,A5) + 32 and + 288: cmpi.l #$200000 / bge / addi.l #$200000 (the left edge), then
+ * cmpi.l #$1200000 / bls / addi.l #$1200000 (the right); the camera follows a fighter outside its + 80 ... + 240
+ * ($090D90/$090DC0: move.w #$50,D1 / move.w #$A0,D2, then the test at $3720). Both ranges widen by the margin on
+ * each side; with the left edge below 0 the right test must compare signed (bls becomes ble). Every word is
+ * checked first. */
+static void kof98_patch_edges(const char *set, int margin)
+{
+    const uint32_t B = strcasecmp(set, "kof98") ? 0x090D42 : 0x090E10;
+    struct { uint32_t off; uint32_t orig; int bytes; uint32_t value; } fix[] = {
+        { 0x0C, 0x00200000, 4, (uint32_t)(32 - margin) << 16 },   /* cmpi.l: the left edge */
+        { 0x14, 0x00200000, 4, (uint32_t)(32 - margin) << 16 },   /* addi.l */
+        { 0x20, 0x01200000, 4, (uint32_t)(288 + margin) << 16 },  /* cmpi.l: the right edge */
+        { 0x24, 0x63, 1, 0x6F },                                   /* bls -> ble */
+        { 0x28, 0x01200000, 4, (uint32_t)(288 + margin) << 16 },  /* addi.l */
+        { 0x50, 0x0050, 2, (uint32_t)(80 - margin) },              /* the camera's zone, player 1 */
+        { 0x54, 0x00A0, 2, (uint32_t)(160 + 2 * margin) },
+        { 0x80, 0x0050, 2, (uint32_t)(80 - margin) },              /* player 2 */
+        { 0x84, 0x00A0, 2, (uint32_t)(160 + 2 * margin) },
+    };
+    if (getenv("NGL_KOF98_EDGES")) return;      /* (keep the board's edges, for comparison) */
+    for (size_t i = 0; i < sizeof fix / sizeof *fix; i++) {
+        const uint8_t *p = ng->prom + B + fix[i].off;
+        uint32_t v = fix[i].bytes == 4 ? (uint32_t)p[0] << 24 | p[1] << 16 | p[2] << 8 | p[3] : fix[i].bytes == 2 ? rd16(p) : p[0];
+        if (v != fix[i].orig) { port_log("widescreen: the fighters keep the board's screen edges ($%06X)\n", B + fix[i].off); return; }
+    }
+    for (size_t i = 0; i < sizeof fix / sizeof *fix; i++)
+        for (int k = 0; k < fix[i].bytes; k++) {
+            uint8_t b = (uint8_t)(fix[i].value >> (8 * (fix[i].bytes - 1 - k)));
+            ng->prom[B + fix[i].off + k] = b;
+            ng->ram[B + fix[i].off + k] = b;
+        }
+}
+
 static bool kof98_patch(const char *set, int width)
 {
     int margin = (width - SCREEN_W) / 2;
@@ -585,6 +619,7 @@ static bool kof98_patch(const char *set, int width)
         wr16(ng->ram + ad, v);     /* the 68000's view of the first MB */
     }
     kof98_patch_cull(margin);
+    kof98_patch_edges(set, margin);
     return true;
 }
 

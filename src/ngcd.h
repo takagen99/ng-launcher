@@ -145,7 +145,8 @@ typedef struct {
     uint16_t slot;      /* sprite whose column is copied */
     uint16_t x;         /* hardware X of the copy */
     uint8_t  flip;      /* mirrored */
-    uint8_t  colour;    /* non-zero: every pixel in this palette index */
+    uint8_t  colour;    /* non-zero: every pixel in this palette index; $FF: the whole 16 pixels in the
+                           sprite's own main colour on this line (an edge continued seamlessly) */
     uint16_t pal;       /* with art: its palette */
     const uint8_t *art; /* non-NULL: 16 colour indices per line of the sprite (512 lines) instead of its tiles */
 } NglExtraSprite;
@@ -156,6 +157,8 @@ extern int (*ngl_extend)(const uint16_t *vram, int screen_w, NglExtraSprite *out
 extern int16_t  ngl_slot_dx[384];
 extern uint8_t  ngl_slot_hide[384];   /* non-zero: not drawn this frame */
 extern uint8_t  ngl_slot_bare[384];   /* non-zero: only its copies are drawn this frame (art replacing it) */
+extern uint32_t ngl_hide_tile_lo, ngl_hide_tile_hi;   /* STUDIO: tiles in [lo, hi) are not drawn this frame */
+extern uint32_t ngl_slot_rowmask[384];               /* STUDIO: per slot, its tile rows (bit n: row n) not drawn this frame */
 extern uint32_t ngl_fix_spread;
 extern int      ngl_fill_s0, ngl_fill_s1;   /* STUDIO: sprite slots of a solid fill (a flash) that continues into the
                                                margins along its own edges; s1 < s0: none (video.c) */
@@ -166,6 +169,7 @@ int  widescreen_width_setting(int choice);   /* menu choice 0..3 -> 320/400/424/
 /* flicker to transparency (video.c): objects a game shows every other frame are mixed with the frame before;
    the shadow palette (a game module sets it) darkens instead, by ngl_shadow_strength percent */
 extern int ngl_deflicker, ngl_shadow_palette, ngl_shadow_strength;
+extern int ngl_deflicker_game;   /* STUDIO: 0 when the game module says flicker to transparency misreads it */
 void game_features_setup(const char *set);   /* widescreen.c: per-game settings that do not need widescreen */
 /* a 320-pixel background the module extends: its first tile (names bg_<tile>.png art), the first of its 20
    sprite columns, the first and last columns with art, and its palette */

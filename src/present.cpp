@@ -297,6 +297,7 @@ void save_all()
     disk.text_size = cfg.text_size;
     disk.frame_rate = cfg.frame_rate;
     disk.widescreen = cfg.widescreen; disk.deflicker = cfg.deflicker; disk.shadow = cfg.shadow;   /* STUDIO */
+    disk.side_art = cfg.side_art;
     ngl::save_settings(disk);
     ngl::save_game_settings(game_name, game_title, gcfg);
 }
@@ -370,6 +371,96 @@ void target_rect(int dw, int dh, int w, int h, int &x, int &y, int &rw, int &rh)
     if (rw > 0 && rh > 0) ngl_pixel_aspect = (double)rw / w / ((double)rh / h);   /* STUDIO: for hd.c */
 }
 
+/* STUDIO: side art. What lies beside the picture where the window is wider (or taller) than it: black, the game
+ * itself blurred and darkened (a copy averaged down to 32 x 18 on the CPU, stretched over the window with linear
+ * filtering: no shader needed), or the player's own pictures, side-art/<game>/left.png and right.png beside the
+ * launcher (one of them alone: mirrored for the other side), each fitted into its side over the blurred game.
+ * (The idea of cps2recomp's side art and "Blurred game"; this is our own code.) */
+extern "C" uint32_t *ngl_png_load(const char *path, int *w, int *h);
+extern "C" const char *plat_exe_dir(void);
+namespace side {
+GLuint blur_tex, blur_fbo, pic_tex[2], pic_fbo[2];
+int pic_w[2], pic_h[2];
+bool pic_mirror[2];
+std::string pics_for;                /* the game the pictures were loaded for */
+
+void upload(GLuint &tex, GLuint &fbo, const uint32_t *px, int w, int h, bool mirror)
+{
+    std::vector<uint32_t> rows((size_t)w * h);
+    for (int y = 0; y < h; y++)                    /* GL's rows go up; ours down */
+        for (int x = 0; x < w; x++) rows[(size_t)(h - 1 - y) * w + x] = px[(size_t)y * w + (mirror ? w - 1 - x : x)];
+    if (!tex) glGenTextures(1, &tex);
+    glBindTexture(GL_TEXTURE_2D, tex);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, w, h, 0, GL_BGRA, GL_UNSIGNED_BYTE, rows.data());
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    if (!fbo) glGenFramebuffers(1, &fbo);
+    glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex, 0);
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+}
+
+void load_pictures()
+{
+    if (pics_for == game_name) return;
+    pics_for = game_name;
+    uint32_t *img[2] = { nullptr, nullptr };
+    int w[2] = { 0, 0 }, h[2] = { 0, 0 };
+    for (int s = 0; s < 2; s++) {
+        std::string p = std::string(plat_exe_dir()) + "/side-art/" + game_name + (s ? "/right.png" : "/left.png");
+        img[s] = ngl_png_load(p.c_str(), &w[s], &h[s]);
+    }
+    for (int s = 0; s < 2; s++) {
+        int from = img[s] ? s : img[1 - s] ? 1 - s : -1;
+        pic_w[s] = pic_h[s] = 0;
+        if (from < 0) continue;
+        pic_w[s] = w[from]; pic_h[s] = h[from];
+        upload(pic_tex[s], pic_fbo[s], img[from], w[from], h[from], from != s);
+    }
+    free(img[0]); free(img[1]);
+}
+
+/* the blurred game over the whole window, then (mode 2) the pictures in the sides */
+void draw(const uint32_t *fb, int w, int h, int dw, int dh, int x, int y, int rw, int rh)
+{
+    if (cfg.side_art == 0 || (x <= 0 && y <= 0)) return;
+    enum { BW = 32, BH = 18 };
+    static uint32_t small[BW * BH];
+    for (int by = 0; by < BH; by++)
+        for (int bx = 0; bx < BW; bx++) {
+            int x0 = bx * w / BW, x1 = (bx + 1) * w / BW, y0 = by * h / BH, y1 = (by + 1) * h / BH;
+            uint32_t r = 0, g = 0, b = 0, n = 0;
+            for (int yy = y0; yy < y1; yy += 2)
+                for (int xx = x0; xx < x1; xx += 2) {
+                    uint32_t c = fb[(size_t)yy * w + xx];
+                    r += c >> 16 & 255; g += c >> 8 & 255; b += c & 255; n++;
+                }
+            if (!n) n = 1;
+            /* darkened to 40 %, so the game's own picture stands out */
+            small[by * BW + bx] = 0xFF000000u | (r * 2 / 5 / n) << 16 | (g * 2 / 5 / n) << 8 | (b * 2 / 5 / n);
+        }
+    upload(blur_tex, blur_fbo, small, BW, BH, false);
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, blur_fbo);
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
+    glBlitFramebuffer(1, 1, BW - 1, BH - 1, 0, 0, dw, dh, GL_COLOR_BUFFER_BIT, GL_LINEAR);   /* (inner texels: no dark rim) */
+    if (cfg.side_art == 2) {
+        load_pictures();
+        for (int s = 0; s < 2; s++) {
+            if (!pic_w[s]) continue;
+            int sx0 = s ? x + rw : 0, sx1 = s ? dw : x;            /* the side, window pixels */
+            if (sx1 - sx0 < 8) continue;
+            double k = std::min((double)(sx1 - sx0) / pic_w[s], (double)dh / pic_h[s]);
+            int pw = (int)std::lround(pic_w[s] * k), ph = (int)std::lround(pic_h[s] * k);
+            int px = s ? sx0 : sx1 - pw, py = (dh - ph) / 2;       /* against the picture, centred up and down */
+            glBindFramebuffer(GL_READ_FRAMEBUFFER, pic_fbo[s]);
+            glBlitFramebuffer(0, 0, pic_w[s], pic_h[s], px, py, px + pw, py + ph, GL_COLOR_BUFFER_BIT, GL_LINEAR);
+        }
+    }
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    (void)y; (void)rh;
+}
+} // namespace side
+
 void draw_picture(const uint32_t *fb, int w, int h)
 {
     int dw, dh;
@@ -386,6 +477,7 @@ void draw_picture(const uint32_t *fb, int w, int h)
     glClearColor(0, 0, 0, 1);
     glClear(GL_COLOR_BUFFER_BIT);
     if (rw <= 0 || rh <= 0) return;
+    side::draw(fb, w, h, dw, dh, x, y, rw, rh);   /* STUDIO */
     int gy = dh - y - rh;                         /* GL window coordinates: origin bottom left */
     if (chain) {
         ensure_tex(tex_out, fbo_out, out_w, out_h, rw, rh, false);
@@ -846,6 +938,9 @@ void display_page()
         rows.push_back(neoui::choice("SHADOW DARKNESS", { "25 %", "50 %", "75 %", "100 %" }, []() { return cfg.shadow; },
                                      [](int v) { cfg.shadow = v; ngl_shadow_strength = 25 * (v + 1); menu_dirty = true; },
                                      "with transparent flicker effects"));
+        rows.push_back(neoui::choice("SIDE ART", { "BLACK", "BLURRED GAME", "PICTURES" }, []() { return cfg.side_art; },
+                                     [](int v) { cfg.side_art = v; side::pics_for.clear(); menu_dirty = true; },
+                                     "beside the picture; pictures: side-art\\<game>\\left.png and right.png"));
         rows.push_back(neoui::choice("FILTER", { "SHARP", "SMOOTH" }, []() { return cfg.smooth ? 1 : 0; },
                                      [](int v) { cfg.smooth = v != 0; menu_dirty = true; }, "used when no shader is active"));
         rows.push_back(neoui::choice("FULLSCREEN", { "OFF", "ON" },
