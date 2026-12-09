@@ -230,6 +230,8 @@ Third-party components keep their own licences:
 - Windows package only: [Python](https://www.python.org) embeddable package – PSF License;
   [TinyCC](https://repo.or.cz/tinycc.git) – LGPL-2.1 (all licence texts in the package's `licenses\` folder)
 
+<br>
+
 <p align="center">
   <a href="https://www.buymeacoffee.com/vornoff"><img src="https://img.buymeacoffee.com/button-api/?text=Buy%20me%20a%20coffee&amp;emoji=%E2%98%95&amp;slug=vornoff&amp;button_colour=BD5FFF&amp;font_colour=ffffff&amp;font_family=Lato&amp;outline_colour=000000&amp;coffee_colour=FFDD00" alt="Buy me a coffee"></a>
 </p>
