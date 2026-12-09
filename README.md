@@ -13,7 +13,9 @@ everything generated from them (translated code, caches) stays on your computer.
 
 **[Manual](docs/MANUAL.md)** – menus and where each option is, controls, command line, adding games to Steam.
 
-If you'd like to support development, you can [buy me a coffee](https://buymeacoffee.com/vornoff).
+<p align="center">
+  <strong>If you'd like to support development, you can <a href="https://buymeacoffee.com/vornoff">buy me a coffee</a>. ☕</strong>
+</p>
 
 ## Supported systems
 
