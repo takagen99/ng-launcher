@@ -9,13 +9,11 @@ remappable controls for two players.
 Programs, graphics and sound are read at run time from your own disc images and cartridge sets, and
 everything generated from them (translated code, caches) stays on your computer.
 
+<a href="https://buymeacoffee.com/vornoff"><img src="https://cdn.buymeacoffee.com/buttons/v2/default-yellow.png" alt="Buy me a coffee" width="174"></a>
+
 ![Library](docs/screenshots/library.png)
 
 **[Manual](docs/MANUAL.md)** – menus and where each option is, controls, command line, adding games to Steam.
-
-<p align="center">
-  <strong>If you'd like to support development, you can <a href="https://buymeacoffee.com/vornoff">buy me a coffee</a>. ☕</strong>
-</p>
 
 ## Supported systems
 
