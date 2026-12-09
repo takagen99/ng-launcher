@@ -69,11 +69,44 @@ typedef struct { const char *file; uint8_t region; uint32_t src, dst, len, crc; 
 typedef struct { const char *name; uint32_t size[4]; int first, count; } CartLayout;
 #include "cart_layouts.inc"
 
+/* Kizuna's two board configurations share the same ROMs. Accept the descriptive
+   ZIP name as an alias for the separate 4-player set. */
+const char *cart_canonical_set(const char *set)
+{
+    return strcasecmp(set, "kizuna4way") == 0 ? "kizuna4p" : set;
+}
+
+static bool cart_uses_ftc1b(const char *set)
+{
+    return strcasecmp(cart_canonical_set(set), "kizuna4p") == 0;
+}
+
 static const CartLayout *find_layout(const char *set)
 {
     for (size_t i = 0; i < sizeof cart_layouts / sizeof *cart_layouts; i++)
         if (!strcasecmp(cart_layouts[i].name, set)) return &cart_layouts[i];
     return NULL;
+}
+
+/* Kizuna's shared program ROM, in the two layouts used by ZIP and NeoBuilder. */
+#define KIZUNA_P_SIZE 0x200000
+#define KIZUNA_ZIP_P_CRC 0x75d2b3deu
+#define KIZUNA_NEO_P_CRC 0x4b14a16fu
+
+static bool kizuna_zip_program(uint64_t size, uint32_t crc)
+{
+    return size == KIZUNA_P_SIZE && crc == KIZUNA_ZIP_P_CRC;
+}
+
+static const char *cart_stem(const char *path, char stem[64])
+{
+    const char *base = strrchr(path, '/');
+    base = base ? base + 1 : path;
+    const char *backslash = strrchr(base, '\\');
+    if (backslash) base = backslash + 1;
+    const char *dot = strrchr(base, '.');
+    snprintf(stem, 64, "%.*s", dot ? (int)(dot - base) : (int)strlen(base), base);
+    return cart_canonical_set(stem);
 }
 
 static Part *find_part(Part *pt, int np, const char *file)
@@ -146,6 +179,7 @@ typedef struct { const char *name, *parent, *year, *maker, *title; } CartTitle;
 /* Library view: metadata of a set (MAME GAME() line); NULL if unknown. */
 const char *cart_title(const char *set, const char **year, const char **maker)
 {
+    set = cart_canonical_set(set);
     for (size_t i = 0; i < sizeof cart_titles / sizeof cart_titles[0]; i++)
         if (!strcasecmp(cart_titles[i].name, set)) {
             if (year) *year = cart_titles[i].year;
@@ -157,21 +191,26 @@ const char *cart_title(const char *set, const char **year, const char **maker)
 
 /* Library view: cheap check whether a ZIP is a Neo Geo cartridge set (central directory only, nothing is
  * unpacked): known MAME layout, or at least one P-ROM and one C-ROM file. BIOS archives are rejected. */
-bool cart_probe(const char *zip_path)
+bool cart_probe(const char *zip_path, bool *kizuna)
 {
+    *kizuna = false;
     if (is_neo(zip_path)) {
         FILE *f = plat_fopen(zip_path, "rb");
         uint32_t sz[6], ngh;
         bool ok = f && neo_header(f, sz, &ngh, NULL);
+        if (ok && ngh == 0x216 && sz[0] == KIZUNA_P_SIZE) {
+            uint8_t buf[8192];
+            mz_ulong crc = MZ_CRC32_INIT;
+            size_t remaining = sz[0];
+            while (remaining && fread(buf, 1, sizeof buf, f) == sizeof buf) {
+                crc = mz_crc32(crc, buf, sizeof buf);
+                remaining -= sizeof buf;
+            }
+            *kizuna = remaining == 0 && crc == KIZUNA_NEO_P_CRC;
+        }
         if (f) fclose(f);
         return ok;
     }
-    const char *base = strrchr(zip_path, '/');
-    base = base ? base + 1 : zip_path;
-    char set[64]; snprintf(set, sizeof set, "%s", base);
-    char *dot = strrchr(set, '.'); if (dot) *dot = 0;
-    if (!strcasecmp(set, "neogeo") || !strcasecmp(set, "neocdz") || !strcasecmp(set, "aes")) return false;
-    if (find_layout(set)) return true;
     mz_zip_archive z;
     memset(&z, 0, sizeof z);
     if (!mz_zip_reader_init_file(&z, zip_path, 0)) return false;
@@ -179,23 +218,33 @@ bool cart_probe(const char *zip_path)
     for (mz_uint i = 0; i < mz_zip_reader_get_num_files(&z); i++) {
         mz_zip_archive_file_stat st;
         if (!mz_zip_reader_file_stat(&z, i, &st) || st.m_is_directory) continue;
+        *kizuna |= kizuna_zip_program(st.m_uncomp_size, st.m_crc32);
         int num, k = classify(st.m_filename, &num);
         if (k == K_P && num >= 1) have_p = true;
         if (k == K_C) have_c = true;
     }
     mz_zip_reader_end(&z);
-    return have_p && have_c;
+    char stem[64];
+    const char *set = cart_stem(zip_path, stem);
+    if (*kizuna) return true;
+    if (!strcasecmp(set, "neogeo") || !strcasecmp(set, "neocdz") || !strcasecmp(set, "aes")) return false;
+    return find_layout(set) || (have_p && have_c);
 }
 
 bool cart_have_lo;   /* 000-lo.lo loaded from the set (video_init then keeps ng->zoomy) */
 static char cart_set[64];
+static bool cart_kizuna;
 const char *cart_set_name(void) { return cart_set; }
-static bool neo_load(const char *path);
+const char *cart_settings_set(void)
+{
+    return cart_kizuna ? (ngl_ftc1b ? "kizuna4way" : "kizuna") : NULL;
+}
+static bool neo_load(const char *path, int four_player);
 static bool cart_finish(const char *how);
 
-bool cart_load(const char *zip_path)
+bool cart_load(const char *zip_path, int four_player)
 {
-    if (is_neo(zip_path)) return neo_load(zip_path);
+    if (is_neo(zip_path)) return neo_load(zip_path, four_player);
     mz_zip_archive z;
     memset(&z, 0, sizeof z);
     if (!mz_zip_reader_init_file(&z, zip_path, 0)) { port_log("cart: %s is not a readable ZIP\n", zip_path); return false; }
@@ -215,10 +264,15 @@ bool cart_load(const char *zip_path)
     mz_zip_reader_end(&z);
     qsort(pt, (size_t)np, sizeof *pt, cmp_part);
 
-    char set[64]; {
-        const char *b = strrchr(zip_path, '/'); b = b ? b + 1 : zip_path;
-        snprintf(set, sizeof set, "%s", b);
-        char *dot = strrchr(set, '.'); if (dot) *dot = 0;
+    char stem[64];
+    const char *set = cart_stem(zip_path, stem);
+    for (int i = 0; i < np; i++) {
+        if (!kizuna_zip_program(pt[i].size, pt[i].crc)) continue;
+        bool board = four_player >= 0 ? four_player != 0 : cart_uses_ftc1b(set);
+        set = board ? "kizuna4p" : "kizuna";
+        cart_kizuna = true;
+        ngl_ftc1b = board;
+        break;
     }
     snprintf(cart_set, sizeof cart_set, "%s", set);
     bool ok = true, have_s = false, sma = false, known = cart_prot_known(set);
@@ -439,7 +493,7 @@ static uint8_t *read_part(FILE *f, uint32_t n)
     return d;
 }
 
-static bool neo_load(const char *path)
+static bool neo_load(const char *path, int four_player)
 {
     FILE *f = plat_fopen(path, "rb");
     if (!f) { port_log("cart: cannot open %s\n", path); return false; }
@@ -452,6 +506,7 @@ static bool neo_load(const char *path)
         free(p); free(s); free(m); free(v1); free(v2); free(c);
         port_log("cart: %s is too short\n", path); return false;
     }
+    bool kizuna = ngh == 0x216 && sz[0] == KIZUNA_P_SIZE && mz_crc32(MZ_CRC32_INIT, p, sz[0]) == KIZUNA_NEO_P_CRC;
     for (uint32_t k = 0; k + 1 < sz[0]; k += 2) { uint8_t t = p[k]; p[k] = p[k + 1]; p[k + 1] = t; }
     ng->prom = p; ng->prom_size = sz[0];
     memset(ng->fix, 0, sizeof ng->fix);
@@ -472,6 +527,12 @@ static bool neo_load(const char *path)
         if (neo_layout_ok(L, 1u << 1 | 1u << 2 | 1u << 3)) best = L;
     }
     const char *set = best ? best->name : p_only ? p_only->name : neo_by_ngh(ngh);
+    if (kizuna) {
+        char stem[64];
+        cart_kizuna = true;
+        ngl_ftc1b = four_player >= 0 ? four_player != 0 : cart_uses_ftc1b(cart_stem(path, stem));
+        set = ngl_ftc1b ? "kizuna4p" : "kizuna";
+    }
     if (set) snprintf(cart_set, sizeof cart_set, "%s", set);
     else {                                          /* unknown (homebrew, hack): the file name */
         const char *b = strrchr(path, '/'); b = b ? b + 1 : path;
@@ -505,10 +566,11 @@ void cart_set_bank(uint32_t n)
     cart_set_bank_base(0x100000 + (n * 0x100000) % (banked < 0x100000 ? 0x100000 : banked));
 }
 
-/* id for cache paths (like disc_id for CDs): FNV-1a over the P-ROM */
+/* Cache and state identity: the same P-ROM can run on two different boards. */
 uint32_t cart_id(void)
 {
     uint32_t h = 2166136261u;
     for (uint32_t i = 0; i < ng->prom_size; i++) { h ^= ng->prom[i]; h *= 16777619u; }
+    if (ngl_ftc1b) h = (h ^ 1u) * 16777619u;
     return h;
 }

@@ -3,7 +3,7 @@
 Play Neo Geo games – Neo Geo CD discs and AES/MVS cartridges – on Linux and Windows as **native code**. The
 launcher translates each game's 68000 program into C once, compiles it and from then on runs it directly on
 your CPU (static recompilation). Around that it offers a gamepad-driven library, CRT shaders, save states and
-remappable controls for two players.
+remappable controls.
 
 **No game data is included.** There is no game code, no BIOS and nothing derived from ROMs in this project.
 Programs, graphics and sound are read at run time from your own disc images and cartridge sets, and
@@ -34,7 +34,8 @@ AES or MVS is chosen globally or per game (see [Home and arcade mode](#home-and-
 - **Save states** – 10 slots per game
 - **Frame rate** – the console's original 59.60 Hz for VRR screens (FreeSync/G-Sync), or 60 Hz with vsync
   for tear-free play on any monitor
-- **Two players** – remappable keys and gamepad buttons, button combinations (A+B, C+D, …)
+- **Controls** – global or per-game key and gamepad bindings, including A+B+C+D on a single input
+- **Picture sizing** – 304- or 320-pixel picture width before shaders and an integer scale limit in fullscreen
 - **Home or arcade mode** – cartridges run as on the AES home console or as on an MVS arcade board (coins,
   credits, attract mode, title screen, high scores kept); globally or per game
 - **Per-game settings** – region (Japan/USA/Europe), system and the game's own soft DIP switches
@@ -45,7 +46,8 @@ AES or MVS is chosen globally or per game (see [Home and arcade mode](#home-and-
 ## Installation
 
 Download the latest version from the [releases](../../releases). On first start, add your ROM folders in the
-library's settings (*Start → Settings → Add folder*).
+library's settings (*Start → Settings → Add folder*). The browser starts next to the launcher. On Windows,
+use its drive list to browse another drive.
 
 ### Windows
 
@@ -59,7 +61,7 @@ Nothing else is needed: Python and the C compiler for the translation come with 
 installs nothing and writes only into its own folder – settings, save states and translated games are kept
 in `user\`. To remove it, delete the folder.
 
-**Updating:** unpack the new version over the old one (same place, replace the files). The `user\` folder
+**Updating:** use *Main menu → Updates*, or unpack the new version over the old one. The `user\` folder
 with your settings, save states and translated games is kept, and the new version takes it over. If games
 should still not show as *native* afterwards, delete `user\cache` – settings and save states stay, the
 translations are made again the next time you play.
@@ -83,7 +85,7 @@ up translating a game again):
 Settings are kept in `~/.config/neogeo-launcher`, save states in `~/.local/share/neogeo-launcher`, translated
 games in `~/.cache/neogeo-launcher`.
 
-**Updating:** replace the AppImage with the new one; settings, save states and translations are kept. If games
+**Updating:** use *Main menu → Updates*, or replace the AppImage with the new one. Settings, save states and translations are kept. If games
 should still not show as *native* afterwards, delete `~/.cache/neogeo-launcher` – the translations are made
 again the next time you play.
 
@@ -110,6 +112,9 @@ an MVS arcade board: the attract mode says *insert coin*, a coin brings up the t
 countdown, and continues cost credits. Some games differ between the two (difficulty, texts, endings,
 explanation screens). Choose the mode under *Settings → Cartridge system*, or per game under *Game settings →
 System*.
+
+For Kizuna Encounter, the library identifies the ROM by its contents and offers both the standard game and
+the four-player arcade version from the same ZIP or .neo file.
 
 - **Free play** is on by default: *Start* begins a game without coins. Switch it off under *Settings → Free play
   (arcade)* to play with credits.
@@ -191,6 +196,7 @@ needed.
 Optional: with a Neo Geo BIOS file (in the game's ZIP, `neogeo.zip`/`aes.zip` next to the games, or loose in
 the ROM folder), cartridge games whose logo is drawn by the BIOS show it. No BIOS code runs; see the
 [manual](docs/MANUAL.md#bios-file-optional).
+Neo Geo CD games also look for optional BIOS data beside their disc images.
 
 ## Accuracy
 

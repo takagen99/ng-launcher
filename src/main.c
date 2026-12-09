@@ -1,7 +1,7 @@
 /* Neo Geo Launcher - frontend + frame loop (Neo Geo CD and cartridge sets).
  * Usage: neogeo-launcher                     library frontend (gui.cpp)
  *        neogeo-launcher <disc.cue|disc.chd|set.zip|game.neo> [options]
- *   --bios <file>        CD BIOS (data tables only; default: search for neocd_z.rom)
+ *   --bios <file>        CD BIOS data tables; auto-detected near CD images by default
  *   --save-dir <dir>     memory card directory (default: ~/.local/share/neogeo-launcher)
  *   --no-card            start without a memory card
  *   --lo <000-lo.lo>     exact zoom table (generated otherwise)
@@ -36,6 +36,7 @@
  *   --export-neo <file>  write the loaded cartridge as a .neo file (reference runs with Geolith) and exit
  *   --press F:KEYS       press keys from frame F for 6 frames (s=start, a,b,c,d, U,D,L,R, o=coin)
  *   --mvs / --aes        cartridge in arcade mode (MVS: coins, credits, title) or home mode (default: settings)
+ *   --four-player / --two-player  select the board for Kizuna Encounter
  *   --free-play 0|1      arcade mode: start without credits (default: settings, on)
  *   --cpu-speed PERCENT  68000 overclock, 100-400 (default: game settings, 100 = original) */
 #include "ngcd.h"
@@ -124,7 +125,8 @@ void ngl_seg_request_break(void)
 NGCD *ng = &machine;
 double ngl_master_clock = MASTER_CLOCK_HOME;
 bool ngl_mvs, ngl_free_play = true;
-uint8_t ngl_in_coin;
+bool ngl_ftc1b;
+uint8_t ngl_in_coin, ngl_in_p3, ngl_in_p4;
 uint8_t ngl_sram[0x10000];
 bool ngl_sram_locked;
 char ngl_game_name[128];
@@ -196,7 +198,7 @@ static void mkdirs(const char *path)
 }
 
 /* argv of the translator for disc (learn: incremental); buf holds the strings. NULL if not installed. */
-const char **ngl_translator_argv(const char *disc, bool learn, char buf[2][1100], const char *argv[8])
+const char **ngl_translator_argv(const char *disc, bool learn, const char *board, char buf[2][1100], const char *argv[8])
 {
     const char *ed = plat_exe_dir();
     const char *cand[] = { "%s/../../tools/recomp_ngcd.py", "%s/../share/neogeo-launcher/tools/recomp_ngcd.py",
@@ -216,6 +218,7 @@ const char **ngl_translator_argv(const char *disc, bool learn, char buf[2][1100]
     int n = 0;
     argv[n++] = buf[0]; argv[n++] = "-I"; argv[n++] = buf[1]; argv[n++] = disc;
     if (learn) argv[n++] = "--learn";
+    if (board) argv[n++] = board;
     argv[n] = NULL;
     return argv;
 }
@@ -224,7 +227,8 @@ static void start_background_recomp(const char *disc, const char *lib_path, bool
 {
     char lock[1100], dir[1024], logp[1100], buf[2][1100];
     const char *argv[8];
-    if (!ngl_translator_argv(disc, learn, buf, argv)) return;
+    const char *board = cart_settings_set() ? (ngl_ftc1b ? "--four-player" : "--two-player") : NULL;
+    if (!ngl_translator_argv(disc, learn, board, buf, argv)) return;
     snprintf(dir, sizeof dir, "%s", lib_path);
     char *slash = strrchr(dir, '/');
     if (!slash) return;
@@ -363,10 +367,14 @@ static void run_frame(void)
                             recomp_active() ? recomp_current_pc() : m68k_get_reg(NULL, M68K_REG_PC),
                             recomp_active() ? recomp_overshoot() : ngl_int_carry);
         }
-        if (hle_watchdog_line() && recomp_active()) {   /* arcade mode: the board restarted */
+        if (hle_watchdog_line()) {   /* charge the reset cycles at the start of the next line in either mode */
             int rc = m68k_execute(1);
-            recomp_sync_from_musashi();
-            recomp_set_reset_deficit(rc);
+            if (recomp_active()) {
+                recomp_sync_from_musashi();
+                recomp_set_reset_deficit(rc);
+            } else {
+                ngl_int_carry += rc;
+            }
         }
         sound_run_line();
         video_line_end(line, framebuf);
@@ -412,13 +420,14 @@ static unsigned player_bits(const NglInputMap *m, int p, const Uint8 *k, SDL_Gam
     if (v & 1u << NGI_CD) v |= IN_C | IN_D;
     if (v & 1u << NGI_BC) v |= IN_B | IN_C;
     if (v & 1u << NGI_ABC) v |= IN_A | IN_B | IN_C;
-    return v & 0x3FF;
+    if (v & 1u << NGI_ABCD) v |= IN_A | IN_B | IN_C | IN_D;
+    return v & (0x3FFu | (1u << NGI_COIN));
 }
 
-static SDL_GameController *s_pad[2];             /* player 1 and 2: the first two gamepads connected */
+static SDL_GameController *s_pad[NGI_PLAYERS];   /* gamepads in connection order */
 const char *ngl_player_pad_name(int p)
 {
-    if (p < 0 || p > 1 || !s_pad[p]) return NULL;
+    if (p < 0 || p >= NGI_PLAYERS || !s_pad[p]) return NULL;
     const char *n = SDL_GameControllerName(s_pad[p]);
     return n ? n : "GAMEPAD";
 }
@@ -466,6 +475,51 @@ static int resample(const int16_t *in, int n, int16_t *out, int max_out, double 
     return m;
 }
 
+/* Use the existing BIOS data loader to validate each candidate. */
+static void load_bios_data(const char *explicit_path, const char *disc, bool cart)
+{
+    if (explicit_path) {
+        hle_load_bios_data(explicit_path);
+        return;
+    }
+
+    if (!cart) {
+        static const char *const names[] = { "neocd_z.rom", "neocd.bin" };
+        static const char *const parents[] = { "", "../", "../../" };
+        const char *slash = strrchr(disc, '/');
+#ifdef _WIN32
+        const char *backslash = strrchr(disc, '\\');
+        if (backslash && (!slash || backslash > slash)) slash = backslash;
+#endif
+        int dir_len = slash ? (int)(slash - disc + 1) : 0;
+        size_t path_len = (size_t)dir_len + sizeof "../../neocd_z.rom";
+        char *path = malloc(path_len);
+        if (path) {
+            for (size_t up = 0; up < sizeof parents / sizeof *parents; up++)
+                for (size_t i = 0; i < sizeof names / sizeof *names; i++) {
+                    snprintf(path, path_len, "%.*s%s%s", dir_len, disc, parents[up], names[i]);
+                    FILE *f = plat_fopen(path, "rb");
+                    if (!f) continue;
+                    fclose(f);
+                    if (hle_load_bios_data(path)) {
+                        free(path);
+                        return;
+                    }
+                }
+            free(path);
+        }
+    }
+
+    static const char *const legacy[] = { "neocd_z.rom", "neocd.bin", "build/bios/neocd.bin", "bios/neocd_z.rom" };
+    for (size_t i = 0; i < sizeof legacy / sizeof *legacy; i++) {
+        FILE *f = plat_fopen(legacy[i], "rb");
+        if (!f) continue;
+        fclose(f);
+        if (hle_load_bios_data(legacy[i]) || cart) return;
+    }
+    hle_load_bios_data(NULL);
+}
+
 int gui_main(const char *argv0);   /* gui.cpp: library frontend */
 /* present.cpp: game window (OpenGL, slang shaders via librashader, in-game menu) */
 int  present_open(const char *game_path, int scale, bool fullscreen);
@@ -494,7 +548,7 @@ int main(int argc, char **argv)
     if (argc == 1 || (argc == 2 && !strcmp(argv[1], "--gui"))) return gui_main(argv[0]);
     if (argc == 2 && !strcmp(argv[1], "--version")) { printf("Neo Geo Launcher %s\n", NGL_VERSION); return 0; }
     bool fullscreen = false;
-    int region_cli = 0, mvs_cli = -1, free_play_cli = -1, cpu_cli = -1;
+    int region_cli = 0, mvs_cli = -1, free_play_cli = -1, cpu_cli = -1, four_player = -1;
     const char *disc = NULL, *lo = NULL, *bios = NULL, *recomp_lib = NULL, *profile_path = NULL;
     bool print_wait = false;
     bool force_interp = false, print_id = false, print_dips = false, auto_recomp = true;
@@ -527,6 +581,8 @@ int main(int argc, char **argv)
         else if (!strcmp(argv[i], "--print-dips")) print_dips = true;
         else if (!strcmp(argv[i], "--export-neo") && i + 1 < argc) export_neo = argv[++i];
         else if (!strcmp(argv[i], "--mvs")) mvs_cli = 1;
+        else if (!strcmp(argv[i], "--four-player")) four_player = 1;
+        else if (!strcmp(argv[i], "--two-player")) four_player = 0;
         else if (!strcmp(argv[i], "--cpu-speed") && i + 1 < argc) cpu_cli = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--aes")) mvs_cli = 0;
         else if (!strcmp(argv[i], "--free-play") && i + 1 < argc) free_play_cli = atoi(argv[++i]) != 0;
@@ -569,6 +625,13 @@ int main(int argc, char **argv)
         fprintf(stderr, "usage: %s <disc.cue|disc.chd|set.zip|game.neo> [--lo 000-lo.lo] [--scale N] [--trace] [--headless N] [--shot F:x.ppm] [--press F:keys]\n", argv[0]);
         return 1;
     }
+    size_t dl = strlen(disc);
+    bool cart = dl > 4 && (!strcasecmp(disc + dl - 4, ".zip") || !strcasecmp(disc + dl - 4, ".neo"));
+    if (cart && !cart_load(disc, four_player)) { fprintf(stderr, "could not load cartridge set\n"); return 1; }
+    if (four_player == 1 && !ngl_ftc1b) {
+        fprintf(stderr, "Four-player board is unavailable for this ROM\n");
+        return 1;
+    }
     if (!headless && !print_id && !print_wait && !print_dips && !extract_dir && !profile_path) {
         /* windowed play: region and soft DIPs from the launcher settings (settings.h), unless given here */
         int reg, dip[10], cnt[2], mvs, free_play, cpu;
@@ -582,11 +645,8 @@ int main(int argc, char **argv)
     }
     if (cpu_cli > 0) ngl_set_cpu_speed(cpu_cli);
     static char auto_lib[1024];
-    size_t dl = strlen(disc);
-    bool cart = dl > 4 && (!strcasecmp(disc + dl - 4, ".zip") || !strcasecmp(disc + dl - 4, ".neo"));
     if (cart) {                                   /* cartridge set (AES/MVS game, home or arcade mode) */
-        if (!cart_load(disc)) { fprintf(stderr, "could not load cartridge set\n"); return 1; }
-        ngl_mvs = mvs_cli > 0;
+        ngl_mvs = mvs_cli > 0 || ngl_ftc1b;
         if (free_play_cli >= 0) ngl_free_play = free_play_cli != 0;
         if (ngl_mvs) ngl_master_clock = MASTER_CLOCK_MVS;   /* 59.19 Hz, YM2610 at 8 MHz */
         /* set name (wait states, backup data file of the arcade mode): the ZIP's name, or the set a .neo file was
@@ -672,14 +732,7 @@ int main(int argc, char **argv)
     }
     if (force_interp) recomp_lib = NULL;
 
-    if (!bios) {
-        static const char *cand[] = { "neocd_z.rom", "neocd.bin", "build/bios/neocd.bin", "bios/neocd_z.rom" };
-        for (unsigned k = 0; k < sizeof cand / sizeof *cand && !bios; k++) {
-            FILE *f = fopen(cand[k], "rb");
-            if (f) { fclose(f); bios = cand[k]; }
-        }
-    }
-    hle_load_bios_data(bios);
+    load_bios_data(bios, disc, cart);
     if (ng->sys == SYS_AES) hle_load_cart_bios(disc);
     hle_bios_set_header();
     if (!lo) {
@@ -829,6 +882,7 @@ int main(int argc, char **argv)
     if (adev) SDL_PauseAudioDevice(adev, 0);
 
     SDL_GameController **pad = s_pad;
+    const int players = ngl_ftc1b ? NGI_PLAYERS : 2;
     bool running = true, fast = false, restart = false, combo_held = false, quit_all = false;
     const double frame_ms = 1000.0 * LINES_PER_FRAME * M68K_CYC_PER_LINE / M68K_CLOCK;   /* 16.78 ms = 59.60 Hz, arcade mode 16.90 ms = 59.19 Hz */
     const double game_hz = 1000.0 / frame_ms;
@@ -845,9 +899,9 @@ int main(int argc, char **argv)
             present_event(&e);
             if (e.type == SDL_QUIT) running = false;
             else if (e.type == SDL_CONTROLLERDEVICEADDED) {
-                for (int k = 0; k < 2; k++) if (!pad[k]) { pad[k] = SDL_GameControllerOpen(e.cdevice.which); break; }
+                for (int k = 0; k < players; k++) if (!pad[k]) { pad[k] = SDL_GameControllerOpen(e.cdevice.which); break; }
             } else if (e.type == SDL_CONTROLLERDEVICEREMOVED) {
-                for (int k = 0; k < 2; k++)
+                for (int k = 0; k < players; k++)
                     if (pad[k] && SDL_JoystickInstanceID(SDL_GameControllerGetJoystick(pad[k])) == e.cdevice.which) {
                         SDL_GameControllerClose(pad[k]); pad[k] = NULL;
                     }
@@ -867,7 +921,7 @@ int main(int argc, char **argv)
         }
         /* menu: Select (Back) + Start together, or the Guide/Home button (Xbox, PS), on any gamepad */
         bool combo = false;
-        for (int k = 0; k < 2; k++)
+        for (int k = 0; k < players; k++)
             if (pad[k] && ((SDL_GameControllerGetButton(pad[k], SDL_CONTROLLER_BUTTON_BACK) &&
                             SDL_GameControllerGetButton(pad[k], SDL_CONTROLLER_BUTTON_START)) ||
                            (SDL_GameControllerGetButton(pad[k], SDL_CONTROLLER_BUTTON_GUIDE) && !guide_bound(present_input_map(), k)))) combo = true;
@@ -892,7 +946,7 @@ int main(int argc, char **argv)
                 }
             k = held;
         }
-        ng->in_p1 = 0; ng->in_p2 = 0; ng->in_status = 0; ngl_in_coin = 0;
+        ng->in_p1 = ng->in_p2 = ngl_in_p3 = ngl_in_p4 = ng->in_status = ngl_in_coin = 0;
         if (!present_menu_active() && !combo) {
             const NglInputMap *map = present_input_map();
             unsigned b1 = player_bits(map, 0, k, pad[0]), b2 = player_bits(map, 1, k, pad[1]);
@@ -904,6 +958,15 @@ int main(int argc, char **argv)
             /* coins: each player's COIN; in arcade mode SELECT as well (an MVS has no select buttons) */
             unsigned coin = 1u << NGI_COIN | (ngl_mvs ? 1u << NGI_SELECT : 0);
             ngl_in_coin = (uint8_t)((b1 & coin ? 1 : 0) | (b2 & coin ? 2 : 0));
+            if (ngl_ftc1b) {
+                unsigned b3 = player_bits(map, 2, k, pad[2]), b4 = player_bits(map, 3, k, pad[3]);
+                ngl_in_p3 = (uint8_t)b3;
+                ngl_in_p4 = (uint8_t)b4;
+                if (b3 & 1u << NGI_START) ng->in_status |= ST_P3START;
+                if (b4 & 1u << NGI_START) ng->in_status |= ST_P4START;
+                if (b3 & coin) ngl_in_coin |= 1;
+                if (b4 & coin) ngl_in_coin |= 2;
+            }
             random_input();
             if (hold) fprintf(stderr, "input frame %llu p1=%02x p2=%02x st=%02x\n", (unsigned long long)ng->frame,
                               ng->in_p1, ng->in_p2, ng->in_status);

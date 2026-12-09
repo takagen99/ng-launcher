@@ -120,6 +120,19 @@ static inline void cart_bank_write(uint32_t a, uint8_t v)
     if (a >= 0x2FFFF0) cart_set_bank(v & 7);
 }
 
+/* The NEO-FTC1B multiplexes the two pairs of controls. Output 3 pulls down
+   A or B on both inputs so the MVS BIOS can detect the splitter. */
+uint8_t ngl_ftc1b_ctrlsel;
+
+static uint8_t controller_read(uint8_t primary, uint8_t secondary)
+{
+    if (!ngl_ftc1b) return (uint8_t)~primary;
+    bool second_pair = (ngl_ftc1b_ctrlsel & 1) != 0;
+    uint8_t buttons = second_pair ? secondary : primary;
+    if (ngl_ftc1b_ctrlsel & 4) buttons |= second_pair ? IN_B : IN_A;
+    return (uint8_t)~buttons;
+}
+
 /* ---------- byte accesses ---------------------------------------------- */
 uint8_t bus_read8(uint32_t a)
 {
@@ -131,13 +144,19 @@ uint8_t bus_read8(uint32_t a)
     if (a < 0x200000) { WATCH("r8", a, ng->ram[a]); return ng->ram[a]; }
     switch (a >> 16) {
     case 0x30:   /* REG_P1CNT; REG_DIPSW (active low): arcade mode only DIP 7 free play, $300081 test button off */
-        if (!(a & 1)) return (uint8_t)~ng->in_p1;
-        return ngl_mvs && (a & 0xFF) == 0x01 && ngl_free_play ? 0xBF : 0xFF;
+        if (!(a & 1)) return controller_read(ng->in_p1, ngl_in_p3);
+        if (!ngl_mvs || (a & 0xFF) != 0x01) return 0xFF;
+        return (uint8_t)(0xFF & ~(ngl_free_play ? 0x40 : 0) & ~(ngl_ftc1b ? 0x02 : 0));
     case 0x32:   /* REG_STATUS_A: coin slots 1/2 (active low, arcade mode), service, RTC bits 0 */
         return (a & 1) ? (uint8_t)(ngl_mvs ? 0x3F & ~(ngl_in_coin & 3) : 0x3F) : ng->sound_reply;
-    case 0x34: return (a & 1) ? 0xFF : (uint8_t)~ng->in_p2;
+    case 0x34: return (a & 1) ? 0xFF : controller_read(ng->in_p2, ngl_in_p4);
     case 0x38: /* bit 7 0 home system / 1 MVS, bit 4/5=0 card inserted, bit 6 write protection off */
-        return (a & 1) ? 0xFF : (uint8_t)((ngl_mvs ? 0x80 : 0) | (ng->save_dir[0] ? 0x40 : 0x70) | (~ng->in_status & 0x0F));
+        if (a & 1) return 0xFF;
+        {
+            uint8_t start = ng->in_status;
+            if (ngl_ftc1b) start = (ngl_ftc1b_ctrlsel & 1 ? start >> 4 : start) & 0x05;
+            return (uint8_t)((ngl_mvs ? 0x80 : 0) | (ng->save_dir[0] ? 0x40 : 0x70) | (~start & 0x0F));
+        }
     case 0x3C: { uint16_t w = video_lspc_read(a & ~1); return (a & 1) ? (uint8_t)w : w >> 8; }
     }
     if (a >= 0x400000 && a < 0x800000) {
@@ -166,7 +185,9 @@ void bus_write8(uint32_t a, uint8_t v)
     switch (a >> 16) {
     case 0x30: if ((a & 0xFF) == 0x01) hle_watchdog_kick(); return; /* $300001: watchdog */
     case 0x32: if (!(a & 1)) sound_write_cmd_at(v, ngl_line_pos()); return;
-    case 0x38: return;
+    case 0x38:
+        if (ngl_ftc1b && (a & 0xFF) == 1) ngl_ftc1b_ctrlsel = v & 0x3F;
+        return;
     case 0x3A:
         switch (a & 0x1F) {
         case 0x01: ng->shadow = false; break;

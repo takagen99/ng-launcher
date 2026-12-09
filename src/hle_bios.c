@@ -43,6 +43,10 @@ void ngl_mus_set_stopped(int s);
 #define BIOS_CRDNGH       0x10FDCE   /* NGH number of the game */
 #define BIOS_CRDFILE      0x10FDD0   /* sub-number (byte, 0-15) or bit mask after "search" */
 #define BIOS_STATCURNT_RAW 0x10FEDC
+#define BIOS_STATCHANGE_RAW 0x10FEDD
+#define BIOS_4P_REQUESTED  0x10FEF8   /* cartridge: active-low hard DIP 2 sampled on boot */
+#define BIOS_4P_MODE       0x10FEFA
+#define BIOS_4P_PLUGGED    0x10FEFB
 #define BIOS_CREDIT_DEC   0x10FDB0   /* MVS: credits a game asks for, P1-P4 (BCD) */
 #define BIOS_COMP_TIMER   0x10FDDA   /* MVS: game start compulsion, seconds (BCD) and frames */
 #define BIOS_TITLE_SHOWN  0x10FEC5   /* MVS: the demo already ended for credits ($BC5), no second switch */
@@ -597,6 +601,8 @@ bool hle_watchdog_line(void)
     if (!ngl_mvs || ng->sys != SYS_AES || ++wd_lines < 8 * LINES_PER_FRAME) return false;
     wd_lines = 0;
     port_log("MVS: watchdog reset (frame %llu)\n", (unsigned long long)ng->frame);
+    /* A 68000 reset leaves D0-D7 and A0-A6 alone. Reset the live register state. */
+    if (recomp_active()) recomp_sync_to_musashi();
     mvs_save_backup();
     mvs_warm = true;
     hle_boot_cart(true);
@@ -604,6 +610,12 @@ bool hle_watchdog_line(void)
 }
 
 static bool mvs_credits(void) { return ngl_sram[SRAM_CREDITS] || ngl_sram[SRAM_CREDITS + 1]; }
+
+static void mvs_set_credits(int station, uint8_t amount)
+{
+    ngl_sram[SRAM_CREDITS + station] = amount;
+    if (ngl_ftc1b) ngl_sram[SRAM_CREDITS + 2 + station] = amount;
+}
 
 /* coins ($C12768/$C128A6): each slot counts coins up to its "coins needed" and then adds its credits; the
    compulsion timer restarts and COIN_SOUND is due once per coin. Free play counts coins as well. */
@@ -616,12 +628,14 @@ static void mvs_coins(void)
         const uint8_t *set = &ngl_sram[SRAM_COIN1 + 2 * k];
         if (++mvs_coin_count[k] >= set[0]) {
             mvs_coin_count[k] = 0;
-            ngl_sram[SRAM_CREDITS] = bcd_add(ngl_sram[SRAM_CREDITS], set[1]);
+            int station = ngl_ftc1b ? k : 0;
+            mvs_set_credits(station, bcd_add(ngl_sram[SRAM_CREDITS + station], set[1]));
         }
         RAM(BIOS_COMP_TIMER) = ngl_sram[SRAM_COMPULSION];
         RAM(BIOS_COMP_TIMER + 1) = ngl_sram[SRAM_COMPULSION + 1];
         mvs_coin_sounds++;
-        if (ng->trace) port_log("MVS: coin %d, credits %02x (frame %llu)\n", k + 1, ngl_sram[SRAM_CREDITS], (unsigned long long)ng->frame);
+        if (ng->trace) port_log("MVS: coin %d, credits %02x (frame %llu)\n", k + 1,
+                                ngl_sram[SRAM_CREDITS + (ngl_ftc1b ? k : 0)], (unsigned long long)ng->frame);
     }
 }
 
@@ -632,6 +646,13 @@ static uint8_t mvs_start_filter(uint8_t want)
     static const uint8_t need[4] = { 2, 1, 1, 2 }, grant[8] = { 3, 1, 2, 3, 0, 0, 0, 0 };
     int i = want & 3;
     if (!i) return 0;
+    if (ngl_ftc1b) {   /* sp-45 $C108C8 checks the two stations independently */
+        if (!ngl_free_play) {
+            if (!ngl_sram[SRAM_CREDITS]) i &= ~1;
+            if (!ngl_sram[SRAM_CREDITS + 1]) i &= ~2;
+        }
+        return (uint8_t)i;
+    }
     if ((i & 2) && RAM(BIOS_USER_MODE) == 1) i = 0;
     if (!ngl_free_play && ngl_sram[SRAM_CREDITS] < need[i]) i += 4;
     return grant[i];
@@ -648,7 +669,11 @@ static void mvs_after_player_start(void)
     mvs_forced = 0;
     if (!ngl_free_play)
         for (int p = 0; p < 2; p++)
-            if (f & (1 << p)) ngl_sram[SRAM_CREDITS] = bcd_sub(ngl_sram[SRAM_CREDITS], 1, NULL);
+            if (f & (1 << p)) {
+                int station = ngl_ftc1b ? p : 0;
+                if (ngl_ftc1b && !ngl_sram[SRAM_CREDITS + station]) station ^= 1;
+                mvs_set_credits(station, bcd_sub(ngl_sram[SRAM_CREDITS + station], 1, NULL));
+            }
     ngl_sram_locked = true;   /* $C12912 ends with $C121C6 */
 }
 
@@ -657,6 +682,11 @@ static void mvs_credit_check(void)
 {
     RAM(BIOS_CREDIT_DEC + 2) = RAM(BIOS_CREDIT_DEC + 3) = 0;
     if (ngl_free_play) return;
+    if (ngl_ftc1b) {   /* sp-45 $C10904: one credit balance per station */
+        for (int p = 0; p < 2; p++)
+            if (ngl_sram[SRAM_CREDITS + p] < RAM(BIOS_CREDIT_DEC + p)) RAM(BIOS_CREDIT_DEC + p) = 0;
+        return;
+    }
     uint8_t c = ngl_sram[SRAM_CREDITS];
     bool borrow;
     if (RAM(BIOS_USER_MODE) == 1 && !RAM(BIOS_CREDIT_DEC)) {   /* title: P2 alone asks for a game for two */
@@ -681,8 +711,10 @@ static void mvs_credit_down(void)
     ngl_sram_locked = true;   /* $C1299A ends with $C121C6 */
     if (ngl_free_play) return;
     for (int p = 0; p < 2; p++)
-        if (RAM(BIOS_CREDIT_DEC + p))
-            ngl_sram[SRAM_CREDITS] = bcd_sub(ngl_sram[SRAM_CREDITS], RAM(BIOS_CREDIT_DEC + p), NULL);
+        if (RAM(BIOS_CREDIT_DEC + p)) {
+            int station = ngl_ftc1b ? p : 0;
+            mvs_set_credits(station, bcd_sub(ngl_sram[SRAM_CREDITS + station], RAM(BIOS_CREDIT_DEC + p), NULL));
+        }
 }
 
 /* calls a game routine from inside a BIOS call: it returns to ret (an HLE address), which finishes the BIOS
@@ -713,13 +745,49 @@ static void update_player(int p, uint8_t cur)
     prev_in[p] = cur;
 }
 
+static uint8_t ftc1b_read_inputs(void)
+{
+    uint8_t start = 0;
+    for (unsigned pair = 0; pair < 2; pair++) {
+        bus_write8(0x380001, (uint8_t)pair);
+        start |= (uint8_t)((~bus_read8(0x380000) & 0x05) << (pair * 4));
+        for (unsigned side = 0; side < 2; side++) {
+            uint32_t base = BIOS_P1STATUS + 6 * (2 * pair + side);
+            uint8_t prev = RAM(base + 2), cur = (uint8_t)~bus_read8(0x300000 + 0x40000 * side);
+            uint8_t timer = RAM(base + 5), repeat = cur;
+            /* sp-45 $C176A4: the repeat timer starts at 16, then reloads at 8. */
+            if (cur != prev) timer = 16;
+            else if ((int8_t)--timer < 0) timer = 8;
+            else repeat = 0;
+            RAM(base + 1) = prev;
+            RAM(base + 2) = cur;
+            RAM(base + 3) = (uint8_t)(cur & ~prev);
+            RAM(base + 4) = repeat;
+            RAM(base + 5) = timer;
+        }
+    }
+    bus_write8(0x380001, 0);
+    return start;
+}
+
 /* controllers and start/select (first half of SYSTEM_IO); arcade mode: coins as well */
 static void read_inputs(void)
 {
-    update_player(0, ng->in_p1);
-    update_player(1, ng->in_p2);
+    /* Cartridge SYSTEM_IO starts by advancing the 32-bit BIOS frame counter
+       (sp-s2 $C11680, neo-epo $C113B4). Games can use its low byte as a random stride. */
+    if (ng->sys == SYS_AES) {
+        uint8_t *counter = &ng->ram[0x10FE88];
+        wr32(counter, rd32(counter) + 1);
+    }
     uint8_t st = ng->in_status;
-    if (ngl_mvs) st &= ST_P1START | ST_P2START;   /* an MVS has no select buttons */
+    if (ngl_ftc1b) {
+        st = ftc1b_read_inputs();
+        RAM(BIOS_STATCHANGE_RAW) = (uint8_t)(st & ~RAM(BIOS_STATCURNT_RAW));
+    } else {
+        update_player(0, ng->in_p1);
+        update_player(1, ng->in_p2);
+        if (ngl_mvs) st &= ST_P1START | ST_P2START;   /* an MVS has no select buttons */
+    }
     uint8_t old = RAM(BIOS_STATCURNT_RAW);
     RAM(BIOS_STATCURNT) = st;
     RAM(BIOS_STATCHANGE) = (uint8_t)(st & ~old);
@@ -1741,6 +1809,20 @@ static void hle_restart(void)
     call_user(0);
 }
 
+static void ftc1b_controller_setup(void)
+{
+    /* sp-45 $C10136 and $C17486: hard DIP 2 requests the mode, while
+       the controller output latch probes the two pairs for the adapter. */
+    RAM(BIOS_4P_REQUESTED) = (uint8_t)(~bus_read8(0x300001) & 2);
+    bus_write8(0x380001, 0x24);
+    uint8_t first = (bus_read8(0x300000) | bus_read8(0x340000)) & IN_A;
+    bus_write8(0x380001, 0x2D);
+    uint8_t second = (bus_read8(0x300000) | bus_read8(0x340000)) & IN_B;
+    bus_write8(0x380001, 0);
+    RAM(BIOS_4P_PLUGGED) = first || second ? 0 : 0xFF;
+    RAM(BIOS_4P_MODE) = RAM(BIOS_4P_REQUESTED) ? RAM(BIOS_4P_PLUGGED) : 0;
+}
+
 /* Cartridge in home mode: no IPL/CD; the P-ROM is already in ram[0..0xFFFFF] (cart_load). Like the AES BIOS:
  * clear work RAM, preset sprites, the Z80 starts from the M1 ROM, USER request 0. */
 static void hle_boot_cart(bool reset_cpu)
@@ -1751,6 +1833,7 @@ static void hle_boot_cart(bool reset_cpu)
     cart_prot_reset();
     RAM(BIOS_MVS_FLAG) = ngl_mvs ? 1 : 0;      /* home system (AES) or arcade board (MVS) */
     RAM(BIOS_COUNTRY) = (uint8_t)ng->region;   /* 0 Japan, 1 USA, 2 Europe */
+    if (ngl_ftc1b) ftc1b_controller_setup();
     init_soft_dips();
     read_calendar();
     ng->z80_reset = false;
@@ -1818,5 +1901,6 @@ void hle_state(ngstate_t *s)
         ST_IO(s, mvs_slot_size);
         ST_IO(s, wd_lines);
         ST_IO(s, ngl_sram_locked);
+        if (ngl_ftc1b) ST_IO(s, ngl_ftc1b_ctrlsel);
     }
 }

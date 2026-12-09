@@ -50,7 +50,8 @@ void ngl_set_cpu_speed(int percent);   /* 100 = original; takes effect at the ne
 /* --- input bits (active high, internal) ---------------------------------- */
 enum { IN_UP = 1, IN_DOWN = 2, IN_LEFT = 4, IN_RIGHT = 8,
        IN_A = 16, IN_B = 32, IN_C = 64, IN_D = 128 };
-enum { ST_P1START = 1, ST_P1SELECT = 2, ST_P2START = 4, ST_P2SELECT = 8 };
+enum { ST_P1START = 1, ST_P1SELECT = 2, ST_P2START = 4, ST_P2SELECT = 8,
+       ST_P3START = 0x10, ST_P4START = 0x40 };
 
 enum { SYS_CD = 0, SYS_AES = 1 };   /* Neo Geo CD or cartridge (HLE AES, or HLE MVS in arcade mode) */
 
@@ -59,6 +60,9 @@ enum { SYS_CD = 0, SYS_AES = 1 };   /* Neo Geo CD or cartridge (HLE AES, or HLE 
  * (backup RAM with the credits, BIOS timers) is saved by hle_state() when the arcade mode is on. */
 extern bool    ngl_mvs;            /* cartridge runs as on an MVS board: coins, credits, title screen */
 extern bool    ngl_free_play;      /* hardware DIP 7: start without credits */
+extern bool    ngl_ftc1b;          /* four-player JAMMA splitter attached to the MVS board */
+extern uint8_t ngl_ftc1b_ctrlsel;  /* controller output latch */
+extern uint8_t ngl_in_p3, ngl_in_p4;
 extern uint8_t ngl_in_coin;        /* bit 0 coin slot 1, bit 1 coin slot 2 (active high, like in_p1) */
 extern uint8_t ngl_sram[0x10000];  /* MVS backup RAM $D00000-$D0FFFF */
 extern bool    ngl_sram_locked;    /* $3A000D locks it against writes, $3A001D unlocks */
@@ -174,8 +178,10 @@ int    disc_file_count(void);
 const char *disc_file_name(int i);
 
 /* cart.c */
-bool     cart_load(const char *path);          /* MAME/FBNeo ZIP or .neo file */
+bool     cart_load(const char *path, int four_player);   /* -1: use the conventional set name for board selection */
 const char *cart_set_name(void);               /* MAME set name of the loaded cartridge (.neo: identified) */
+const char *cart_settings_set(void);           /* canonical settings key for a recognized board variant, or NULL */
+const char *cart_canonical_set(const char *set); /* canonical name for a known ZIP alias */
 uint32_t cart_bank_offset(void);
 void     cart_set_bank(uint32_t n);
 void     cart_set_bank_base(uint32_t base);
@@ -183,7 +189,7 @@ uint32_t cart_id(void);
 void     hle_print_dips(void);
 size_t   hle_dips_text(char *buf, size_t n);
 const char *cart_title(const char *set, const char **year, const char **maker);
-bool     cart_probe(const char *zip_path);
+bool     cart_probe(const char *path, bool *kizuna);
 /* cart_prot.c */
 bool     cart_prot_known(const char *set);
 void     cart_prot_load(const char *set, bool decrypted);

@@ -169,10 +169,12 @@ SDL_Window *win = nullptr;
 SDL_GLContext glctx = nullptr;
 GLuint tex_src = 0, fbo_src = 0, tex_out = 0, fbo_out = 0;
 int src_w = 0, src_h = 0, out_w = 0, out_h = 0;
+bool window_multisampled = false;
 size_t frame_count = 0;
 
 ngl::Settings cfg;
 ngl::GameSettings gcfg;
+bool auto_crop = false;
 std::string game_name, game_title, game_path_s;
 
 libra_gl_filter_chain_t chain = nullptr;
@@ -300,6 +302,8 @@ void save_all()
     ngl::Settings disk = ngl::load_settings();
     disk.fullscreen = cfg.fullscreen;
     disk.scale_mode = cfg.scale_mode; disk.aspect = cfg.aspect; disk.smooth = cfg.smooth; disk.volume = cfg.volume;
+    disk.fullscreen_integer_scale = cfg.fullscreen_integer_scale;
+    disk.picture_width = cfg.picture_width;
     disk.shader_on = cfg.shader_on; disk.shader = cfg.shader; disk.shader_params = cfg.shader_params;
     disk.shader_dir = cfg.shader_dir;
     disk.input = cfg.input;
@@ -333,6 +337,16 @@ void load_dips()
 }
 
 /* ---------- picture ------------------------------------------------------------------ */
+bool cartridge_uses_304_pixels(const char *set)
+{
+    static const char *const narrow_sets[] = {
+#include "cart_picture_width.inc"
+    };
+    for (const char *name : narrow_sets)
+        if (strcasecmp(set, name) == 0) return true;
+    return false;
+}
+
 void ensure_tex(GLuint &tex, GLuint &fbo, int &cw, int &ch, int w, int h, bool linear)
 {
     if (!tex) { glGenTextures(1, &tex); glGenFramebuffers(1, &fbo); cw = ch = 0; }
@@ -360,12 +374,13 @@ void target_rect(int dw, int dh, int w, int h, int &x, int &y, int &rw, int &rh)
 {
     double ar = cfg.aspect == ngl::ASPECT_4_3 ? 4.0 / 3.0 : (double)w / h;
     if (cfg.aspect == ngl::ASPECT_STRETCH) { x = 0; y = 0; rw = dw; rh = dh; return; }
-    if (cfg.scale_mode == ngl::SCALE_INTEGER && dh >= h) {
+    if (cfg.scale_mode == ngl::SCALE_INTEGER && dh >= h && dw >= std::lround(h * ar)) {
         int k = dh / h;
+        if (cfg.fullscreen_integer_scale && (SDL_GetWindowFlags(win) & SDL_WINDOW_FULLSCREEN))
+            k = std::min(k, cfg.fullscreen_integer_scale);
         while (k > 1 && (int)std::lround(k * h * ar) > dw) k--;
         rh = k * h;
         rw = (int)std::lround(rh * ar);
-        if (rw > dw) { rw = dw; }
     } else {
         rh = dh; rw = (int)std::lround(dh * ar);
         if (rw > dw) { rw = dw; rh = (int)std::lround(dw / ar); }
@@ -377,10 +392,17 @@ void draw_picture(const uint32_t *fb, int w, int h)
 {
     int dw, dh;
     SDL_GL_GetDrawableSize(win, &dw, &dh);
+    int source_width = w;
+    int width_mode = gcfg.picture_width == ngl::WIDTH_GLOBAL ? cfg.picture_width : gcfg.picture_width;
+    if (w == 320 && (width_mode == ngl::WIDTH_304 || (width_mode == ngl::WIDTH_AUTO && auto_crop))) {
+        fb += 8;
+        w = 304;
+    }
     ensure_tex(tex_src, fbo_src, src_w, src_h, w, h, cfg.smooth && !chain);
-    glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
+    glPixelStorei(GL_UNPACK_ROW_LENGTH, source_width == w ? 0 : source_width);
     glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
     glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, w, h, GL_BGRA, GL_UNSIGNED_BYTE, fb);
+    glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
     int x, y, rw, rh;
     target_rect(dw, dh, w, h, x, y, rw, rh);
     glBindFramebuffer(GL_FRAMEBUFFER, 0);
@@ -419,9 +441,24 @@ void draw_picture(const uint32_t *fb, int w, int h)
         }
     }
     /* unshaded: texture row 0 is the top line, so flip vertically while copying */
-    glBindFramebuffer(GL_READ_FRAMEBUFFER, fbo_src);
+    GLenum filter = cfg.smooth ? GL_LINEAR : GL_NEAREST;
+    GLuint read_fbo = fbo_src;
+    if (window_multisampled && (w != rw || h != rh)) {
+        /* A blit involving the multisampled window framebuffer cannot scale.
+         * Scale in a single-sample framebuffer first, then use a same-size blit
+         * into the window, as for the output of a shader preset. */
+        ensure_tex(tex_out, fbo_out, out_w, out_h, rw, rh, false);
+        glBindFramebuffer(GL_READ_FRAMEBUFFER, fbo_src);
+        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, fbo_out);
+        glBlitFramebuffer(0, 0, w, h, 0, 0, rw, rh, GL_COLOR_BUFFER_BIT, filter);
+        read_fbo = fbo_out;
+        w = rw;
+        h = rh;
+        filter = GL_NEAREST;
+    }
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, read_fbo);
     glBindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
-    glBlitFramebuffer(0, 0, w, h, x, gy + rh, x + rw, gy, GL_COLOR_BUFFER_BIT, cfg.smooth ? GL_LINEAR : GL_NEAREST);
+    glBlitFramebuffer(0, 0, w, h, x, gy + rh, x + rw, gy, GL_COLOR_BUFFER_BIT, filter);
     glBindFramebuffer(GL_FRAMEBUFFER, 0);
 }
 
@@ -855,8 +892,22 @@ void display_page()
                                      [](int v) { shader_scope = v; menu_dirty = true; }, "where the shader choice is stored"));
         if (!shader_error.empty()) rows.push_back(neoui::header("ERROR: " + upper(shader_error)));
         rows.push_back(neoui::header("PICTURE"));
+        rows.push_back(neoui::choice("DEFAULT PICTURE WIDTH", { "AUTO", "304 PIXELS", "320 PIXELS" },
+                                     []() { return cfg.picture_width; },
+                                     [](int v) { cfg.picture_width = v; menu_dirty = true; },
+                                     "Auto uses the known cartridge width or 320 pixels"));
+        rows.push_back(neoui::choice("THIS GAME WIDTH", { "GLOBAL", "AUTO", "304 PIXELS", "320 PIXELS" },
+                                     []() { return gcfg.picture_width + 1; },
+                                     [](int v) { gcfg.picture_width = v - 1; menu_dirty = true; },
+                                     "304 pixels crops 8 pixels on each side before shaders"));
         rows.push_back(neoui::choice("SCALING", { "FIT", "INTEGER" }, []() { return cfg.scale_mode; },
                                      [](int v) { cfg.scale_mode = v; menu_dirty = true; }));
+        rows.push_back(neoui::number("FULLSCREEN SCALE", []() {
+            return cfg.fullscreen_integer_scale ? std::to_string(cfg.fullscreen_integer_scale) + "X" : "AUTO";
+        }, [](int d) {
+            cfg.fullscreen_integer_scale = std::clamp(cfg.fullscreen_integer_scale + d, 0, ngl::MAX_FULLSCREEN_INTEGER_SCALE);
+            menu_dirty = true;
+        }, "Integer scaling only. Auto uses the largest scale that fits"));
         rows.push_back(neoui::choice("ASPECT RATIO", { "4:3", "SQUARE PIXELS", "STRETCH" }, []() { return cfg.aspect; },
                                      [](int v) { cfg.aspect = v; menu_dirty = true; }));
         rows.push_back(neoui::choice("FILTER", { "SHARP", "SMOOTH" }, []() { return cfg.smooth ? 1 : 0; },
@@ -957,6 +1008,12 @@ void states_page(bool save)
     menu.pages.back().sel = state_slot - 1;
 }
 
+std::string game_pad_name(int player)
+{
+    const char *name = ngl_player_pad_name(player);
+    return name ? name : "";
+}
+
 void main_page()
 {
     menu.clear();
@@ -976,11 +1033,19 @@ void main_page()
         rows.push_back(neoui::number("VOLUME", []() { return std::to_string(cfg.volume) + "%"; },
                                      [](int d) { cfg.volume = std::clamp(cfg.volume + d * 5, 0, 100); menu_dirty = true; }));
         rows.push_back(neoui::page_row("CONTROLS", []() {
-            controls::open(menu, cfg.input, []() { menu_dirty = true; }, [](int p) {
-                const char *n = ngl_player_pad_name(p);
-                return std::string(n ? n : "");
+            menu.push("CONTROLS", []() {
+                return std::vector<Row>{
+                    neoui::page_row("THIS GAME", []() {
+                        controls::open_game(menu, cfg.input, gcfg.input, []() {
+                            ngl::save_game_controls(game_name, game_title, gcfg.input);
+                        }, game_pad_name);
+                    }, "keyboard and gamepad bindings for this game"),
+                    neoui::page_row("GLOBAL", []() {
+                        controls::open(menu, cfg.input, []() { menu_dirty = true; }, game_pad_name);
+                    }, "default bindings for games that use the global layout")
+                };
             });
-        }, "keys and gamepad buttons of both players"));
+        }, "keyboard and gamepad bindings"));
         rows.push_back(neoui::page_row("GAME SETTINGS", []() { game_page(); }, "region, CPU speed and soft DIPs"));
         rows.push_back(neoui::action("RESTART GAME", []() { menu_action = 2; }));
         rows.push_back(neoui::action("QUIT TO LIBRARY", []() { menu_action = 1; }));
@@ -1057,7 +1122,8 @@ void present_game_settings(const char *game_path, int *region, int dip[10], int 
                            int *cpu_speed)
 {
     ngl::Settings s = ngl::load_settings();
-    ngl::GameSettings g = ngl::load_game_settings(ngl::game_settings_name(game_path));
+    const char *set = cart_settings_set();
+    ngl::GameSettings g = ngl::load_game_settings(set ? set : ngl::game_settings_name(game_path));
     *region = g.region >= 0 ? g.region : s.region;
     *mvs = g.system >= 0 ? g.system : s.mvs;
     *free_play = s.free_play;
@@ -1069,14 +1135,16 @@ void present_game_settings(const char *game_path, int *region, int dip[10], int 
 int present_open(const char *game_path, int scale, bool fullscreen)
 {
     game_path_s = game_path;
-    game_name = ngl::game_settings_name(game_path);
+    const char *set = cart_settings_set();
+    game_name = set ? set : ngl::game_settings_name(game_path);
     game_title = game_name;
     size_t gl = game_path_s.size();
-    if (gl > 4 && strcasecmp(game_path_s.c_str() + gl - 4, ".zip") == 0) {
+    if (set || (gl > 4 && strcasecmp(game_path_s.c_str() + gl - 4, ".zip") == 0)) {
         if (const char *t = cart_title(game_name.c_str(), nullptr, nullptr)) game_title = t;
     }
     cfg = ngl::load_settings();
     gcfg = ngl::load_game_settings(game_name);
+    auto_crop = ng->sys == SYS_AES && cartridge_uses_304_pixels(cart_set_name());
     play_stats = ngl::load_play_stats(game_name);
     play_stats.last_played = (long long)time(nullptr);
     ngl::save_play_stats(game_name, play_stats);
@@ -1101,10 +1169,13 @@ int present_open(const char *game_path, int scale, bool fullscreen)
 #endif
     if (!glctx) { fprintf(stderr, "OpenGL 3.3: %s\n", SDL_GetError()); return -1; }
     SDL_GL_MakeCurrent(win, glctx);
+    GLint samples = 0;
+    glGetIntegerv(GL_SAMPLES, &samples);
+    window_multisampled = samples > 0;
     SDL_GL_SetSwapInterval(0);                    /* pacing comes from the emulation loop */
     if (getenv("NGL_SHADER_DEBUG"))
-        fprintf(stderr, "GL %s / GLSL %s / %s\n", (const char *)glGetString(GL_VERSION),
-                (const char *)glGetString(GL_SHADING_LANGUAGE_VERSION), (const char *)glGetString(GL_RENDERER));
+        fprintf(stderr, "GL %s / GLSL %s / %s / window samples: %d\n", (const char *)glGetString(GL_VERSION),
+                (const char *)glGetString(GL_SHADING_LANGUAGE_VERSION), (const char *)glGetString(GL_RENDERER), samples);
     IMGUI_CHECKVERSION();
     ImGui::CreateContext();
     ImGuiIO &io = ImGui::GetIO();
@@ -1181,7 +1252,7 @@ void present_notify(const char *msg) { say(msg); }
 
 int present_volume(void) { return cfg.volume; }
 
-const NglInputMap *present_input_map(void) { return &cfg.input; }
+const NglInputMap *present_input_map(void) { return gcfg.input ? &*gcfg.input : &cfg.input; }
 
 /* FRAME RATE (see main.c): refresh rate of the display the window is on, re-read once a second */
 double present_refresh_hz(void)

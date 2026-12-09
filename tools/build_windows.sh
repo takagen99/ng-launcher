@@ -68,7 +68,7 @@ cp "$BUILD/neogeo-launcher.exe" "$BUILD/m68krecomp.exe" "$PKG/"
 cp "$MINGW/bin/SDL2.dll" "$PKG/"
 [ -f "$MINGW/bin/SDL3.dll" ] && cp "$MINGW/bin/SDL3.dll" "$PKG/"      # Fedora's SDL2 is sdl2-compat on SDL3
 [ -n "$LIBRA" ] && [ -f "$LIBRA" ] && cp "$LIBRA" "$PKG/librashader.dll"   # C++ runtime linked in statically
-cp "$ROOT/tools/recomp_ngcd.py" "$PKG/tools/"
+cp "$ROOT/tools/recomp_ngcd.py" "$ROOT/tools/update_launcher.py" "$PKG/tools/"
 cp "$ROOT/src/recomp_rt.h" "$PKG/src/" && cp -r "$ROOT/src/rt" "$PKG/src/rt"
 cp -r "$ROOT/third_party/neogeorecomp/include" "$PKG/third_party/neogeorecomp/include"
 cp -r "$ROOT/third_party/shaders" "$PKG/shaders"

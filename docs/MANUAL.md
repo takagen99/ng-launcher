@@ -25,9 +25,10 @@ All menus (library and in-game) work with a gamepad or the keyboard; no mouse is
 | Change a value | left / right | left / right |
 | Confirm (A) | A | Enter or Space |
 | Back (B) | B | Esc or Backspace |
-| Filter (X, library) | X | Tab |
+| Cycle list filters (library) | Select / Back | Tab |
 | Game options (Y, library) | Y | F2 |
 | Jump to previous / next letter (library) | LB / RB | Page Up / Page Down |
+| Previous / next page of games | LT / RT | |
 | Main menu (library) | Start | Esc |
 
 The bottom line of every page names the buttons that do something there, and the grey line above it explains
@@ -45,11 +46,15 @@ cartridges), the title and the translation status:
 | *interpreter* | not translated yet; the game plays in the interpreter (works, uses more CPU) |
 | *failed* | the translation failed; the game options show why (*Error*) and offer *Translate again* |
 
+Highlight *Error* in Game Options to see the path to the game's `recomp.log` and press **A** to copy it.
+If the build failed, the log contains the full compiler or linker diagnostic.
+
 - **A** starts the selected game.
 - **Y** or **right** opens its [game options](#game-options-and-game-settings).
-- **X** switches the filter: all games, favourites, recently played, Neo Geo CD, AES/MVS cartridges, native,
+- **Select** switches the filter: all games, favourites, recently played, Neo Geo CD, AES/MVS cartridges, native,
   not translated. The title line shows the filter and how many games it lists.
 - **LB / RB** jump to the previous or next first letter.
+- **LT / RT** move back or forward by one visible page.
 - **Start** (keyboard: Esc) opens the main menu.
 
 Favourites are marked with `*`.
@@ -63,22 +68,28 @@ Favourites are marked with `*`.
 | Back to the games | closes the menu |
 | Translate all games | queues every game that has no native library yet; they are translated one after the other |
 | Settings | see below |
+| Updates | check GitHub for a stable release and install it from the launcher |
 | Rescan folders | looks for new or removed games in the ROM folders |
 | Quit launcher | closes the library; a translation that is running finishes in the background |
+
+**Updates:** choose *Check for updates*, then *Install and restart* when a newer stable release is available.
+This works with the Linux AppImage and the portable Windows ZIP. The launcher checks the download's SHA-256
+checksum and restarts from the same path. Your settings, saves and translations stay in their existing
+folders. Wait for queued translations to finish before installing an update.
 
 **Settings** (*Main menu → Settings*):
 
 | Section / entry | Values | Notes |
 |---|---|---|
 | **ROM folders** | one row per folder | select a folder to remove it |
-| Add folder | folder browser | folders with CD images (`.chd`, `.cue`), cartridge sets (`.zip`, MAME/FBNeo names) and `.neo` files |
+| Add folder | folder browser | starts beside the launcher EXE or AppImage. Use *Drives* on Windows to switch drives. Add folders with CD images (`.chd`, `.cue`), cartridge sets (`.zip`, MAME/FBNeo names) and `.neo` files |
 | **Games** | | |
 | Default region | Japan, USA, Europe | language, texts and censorship; can be changed per game |
 | Cartridge system | Home (AES), Arcade (MVS) | see [Home and arcade mode](#home-mode-aes-and-arcade-mode-mvs); per game in the game settings |
 | Free play (arcade) | On, Off | arcade mode only: on = Start begins a game, off = insert coins first |
 | Window scale | 1×–8× | window size of games |
 | Start fullscreen | Off, On | library and games |
-| Controls | page | keys and gamepad buttons of both players, see [Controls](#controls) |
+| Controls | page | keyboard and gamepad bindings, see [Controls](#controls) |
 | Text size | Small, Medium, Large | size of the library text |
 | My presets folder | folder browser | an extra folder with your own RetroArch slang shader presets |
 
@@ -92,6 +103,7 @@ All settings are saved immediately.
 |---|---|
 | Play | starts the game |
 | Game settings | region, system, CPU speed and the game's soft DIP switches (below) |
+| Controls | keyboard and gamepad bindings for this game |
 | Favourite | No, Yes |
 | Translate now / Translate again | builds the native library in the background (shown when the game is not native) |
 | Retranslate | rebuilds the native library (shown when the game is native) |
@@ -130,8 +142,19 @@ Default assignment (changeable under *Settings → Controls* or in the in-game m
 
 The first gamepad belongs to player 1, the second to player 2. The controls page has one page per player with
 a keyboard and a gamepad section: select a row, press A, then press the new key or button. *Reset player N*
-and *Reset all to defaults* restore the assignment above. Button combinations (A+B, C+D, B+C, A+B+C) can be
+and *Reset all to defaults* restore the assignment above. Button combinations (A+B, C+D, B+C, A+B+C, A+B+C+D) can be
 put on a single key or button.
+
+The library recognizes Kizuna Encounter ZIP and .neo files by their program ROM and lists both arcade board
+variants from the same file. Choose *4 Way Battle Version* to boot in four-player arcade mode. Gamepads are
+assigned in connection order. Players 1 and 3 share one station and players 2 and 4 share the other.
+Start with player 1 or 2 and choose the team size in the game. Players 3 and 4 can also be assigned keyboard
+bindings in *Controls*. Settings and save states are separate for the two variants. To select the four-player
+board from the command line, add `--four-player`.
+
+To keep different layouts per game, open *Game options → Controls* or *Controls → This game* in the in-game menu.
+The first change takes a copy of the global layout and saves it for this game. Changes apply immediately.
+Choose *Use global controls* to remove the override and follow the global layout again.
 
 ### Keys while playing
 
@@ -153,7 +176,7 @@ put on a single key or button.
 | Save state / Load state | 10 slots per game; left/right choose the slot, A opens the slot list (with the time of each save) |
 | Display | shader, picture and frame rate (below) |
 | Volume | 0–100 % |
-| Controls | the same pages as in the library settings |
+| Controls | keyboard and gamepad bindings for this game or the global layout |
 | Game settings | region, CPU speed and soft DIPs; *Apply and restart* |
 | Restart game | starts the game from the beginning |
 | Quit to library | ends the game (when started from the command line or Steam: closes it) |
@@ -168,13 +191,21 @@ put on a single key or button.
 | Shader settings | page | *Panel & mask* (subpixel layout and the preset's mask options), *All parameters*, *Reset parameters* |
 | Save for | All games, This game | whether the shader choice is the default or only for this game |
 | **Picture** | | |
+| Default picture width | Auto, 304 pixels, 320 pixels | 304 removes 8 pixels from each side before shaders. 320 shows the full width and is the default. |
+| This game width | Global, Auto, 304 pixels, 320 pixels | Global follows the default picture width. |
 | Scaling | Fit, Integer | integer = sharp whole-number scaling, with borders |
+| Fullscreen scale | Auto, 1×–20× | caps integer scaling in fullscreen. Auto uses the largest scale that fits. |
 | Aspect ratio | 4:3, Square pixels, Stretch | |
 | Filter | Sharp, Smooth | without shader |
 | Fullscreen | Off, On | saved for the library and all games |
 | Frame rate | Original (VRR), 60 Hz (vsync), Auto | original = 59.60 Hz (arcade mode 59.19 Hz) for VRR screens; 60 Hz = no tearing on any monitor, the game runs slightly faster; auto = original from 100 Hz displays up |
 | **Menu** | | |
 | Text size | Small, Medium, Large | |
+
+Auto uses the known visible width for cartridge sets and 320 pixels for CD games and unlisted sets. The
+library also offers Picture Width in Settings and under Game Options > Game Settings.
+For a smaller centered picture in fullscreen, select Integer scaling and set a Fullscreen scale such as 2×.
+The cap applies with 4:3 and Square pixels. If needed, the launcher uses a smaller scale to fit the screen.
 
 ## Home mode (AES) and arcade mode (MVS)
 
@@ -214,7 +245,7 @@ things, and nothing else changes with or without it:
 
 Only this picture and table data is read; no BIOS code runs.
 
-Where the launcher looks, in this order: the game's own ZIP (FBNeo sets include the BIOS files), then
+For cartridges the launcher checks the game's own ZIP first (FBNeo sets include the BIOS files), then
 `neogeo.zip`, then `aes.zip` in the same folder as the game, then loose files in the game's folder or up to two
 folders above it (as in `.neo` collections). Accepted files (checked by checksum):
 
@@ -230,6 +261,10 @@ folders above it (as in `.neo` collections). Accepted files (checked by checksum
 All four BIOS versions contain the same logo; it does not matter which one is found, and the region still
 comes from the launcher's *Region* setting. Other BIOS versions (US `sp-u2.sp1`, Japan, Asia `asia-s3.rom`,
 `neo-po.bin` and others) keep the logo data at other places and are not used.
+
+For CD games the launcher looks for `neocd_z.rom` or `neocd.bin` beside the disc image and up to two folders
+above it. It then checks its existing working-directory locations. Use `--bios <file>` to choose an explicit
+file. If a valid file is found, the built-in BIOS uses its data tables. Otherwise it generates its own tables.
 
 **UniBIOS:** not used. The Universe BIOS is a third-party BIOS whose features (its menus, cheats, region and
 mode switching) are BIOS code, which the launcher does not run – and the launcher already has its own settings

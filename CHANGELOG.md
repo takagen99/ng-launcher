@@ -4,6 +4,22 @@ The version is kept in `VERSION`, raised for every release and shown in the libr
 `neogeo-launcher --version`. Release tags are `v<version>`; the AppImage is named
 `NeoGeoLauncher-<version>-x86_64.AppImage`.
 
+## 0.17 – 2026-12-09
+
+- Fixed a black screen when scaling with shaders off in a multisampled window (issue #11).
+- Fixed a black screen in Garou's MVS demo loop after a watchdog reset (issue #26).
+- Fixed a freeze during the first boss fight in Shock Troopers (issue #14).
+- Folder selection starts beside the launcher. Windows drives are available directly from the folder browser (issue #28).
+- Added in-place updates for the AppImage and portable Windows package (issue #35).
+- A+B+C+D can be assigned to one key or controller button (issue #33).
+- Keyboard and controller layouts can be saved per game (issue #32).
+- The in-game Controls menu groups both layouts. In the library, Select cycles filters and LT/RT turn pages.
+- Neo Geo CD games automatically look for optional BIOS data beside their disc images.
+- Added automatic or fixed 304/320-pixel picture width before shaders, globally and per game (issue #36).
+- Integer scaling can limit the picture size in fullscreen (issue #36).
+- Recognize Kizuna Encounter by ROM content and offer both standard and four-player modes (issue #31).
+- Translation errors show the compiler or linker diagnostic in the game log (issue #39).
+
 ## 0.16 – 2026-12-07
 
 - Sound: commands reach the sound CPU at the right moment within the picture line, and it can hold them back

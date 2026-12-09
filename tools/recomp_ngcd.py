@@ -50,9 +50,9 @@ except OSError:
     HAS_XREF = False
 PRESSES = ['700:s', '900:s', '1000:a', '1100:s', '1200:a', '1400:a', '1600:a', '2000:a', '2400:s']
 
-def run_launcher(disc, frames, extra, seed=None):
+def run_launcher(a, frames, extra, seed=None):
     """Training run: key script, or random input reproducible via seed (NGL_RANDOM_INPUT)."""
-    cmd = [LAUNCHER, disc, '--no-card', '--headless', str(frames)]
+    cmd = [LAUNCHER, a.disc, *a.board_args, '--no-card', '--headless', str(frames)]
     if '--recomp' not in extra: cmd.append('--interpreter')
     env = None
     if seed is None:
@@ -128,6 +128,25 @@ def mem_jobs(srcs, jobs):
     big = max((os.path.getsize(s) for s in srcs if os.path.exists(s)), default=1)
     return max(1, min(jobs, int(avail * 0.7 // (big * GCC_MEM_FACTOR))))
 
+def run_tool(cmd):
+    try:
+        return subprocess.run(cmd, capture_output=True, text=True, errors='replace')
+    except OSError as exc:
+        raise SystemExit(f'cannot run {cmd[0]}: {exc.strerror or exc}')
+
+def fail_tool(label, result):
+    output = '\n'.join(part.strip() for part in (result.stdout, result.stderr) if part.strip())
+    lines = [line.strip() for line in output.splitlines() if line.strip()]
+    # Keep a useful last line for the library's Error row and retain the full diagnostic above it.
+    cause = lines[-1] if lines else f'exit code {result.returncode:#x}'
+    for line in lines:
+        detail = re.search(r'\b(?:fatal )?error:|\bcannot find\b|\bundefined reference\b', line, re.I)
+        if detail:
+            cause = line[detail.start():]
+            break
+    summary = f'{label}: {cause[:300]}'
+    raise SystemExit(f'{output}\n{summary}' if output else summary)
+
 def build(work, mods, jobs):
     gen = os.path.join(work, 'gen')
     srcs = []
@@ -168,7 +187,7 @@ def build(work, mods, jobs):
         for attempt in range(3):
             if attempt == 2: serial.acquire()   # last try: one retrying compiler at a time
             try:
-                r = subprocess.run(CC + flags + ['-c', src, '-o', obj] + inc, capture_output=True, text=True)
+                r = run_tool(CC + flags + ['-c', src, '-o', obj] + inc)
             finally:
                 if attempt == 2: serial.release()
             # a compiler that crashed (no message, or an exception code as exit status) is tried again;
@@ -176,7 +195,8 @@ def build(work, mods, jobs):
             crashed = r.returncode and (not r.stderr.strip() or r.returncode < 0 or r.returncode >= 0xC0000000)
             if not crashed: break
             print(f'    compiler crashed on {os.path.basename(src)} (exit {r.returncode:#x}), retrying', flush=True)
-        if r.returncode: raise SystemExit(f'compiler error in {os.path.basename(src)}: ' + (r.stderr.strip().splitlines() or [f'exit code {r.returncode:#x}'])[-1][:300])
+        if r.returncode:
+            fail_tool(f'compiler error in {os.path.basename(src)}', r)
         return obj
     jobs = mem_jobs(srcs, jobs)
     import threading
@@ -191,14 +211,17 @@ def build(work, mods, jobs):
         rsp = os.path.join(gen, 'objects.rsp')
         with open(rsp, 'w') as f:
             for o in objs: f.write('"' + o.replace('\\', '/') + '"\n')
-        r = subprocess.run(CC + ['-shared', '-o', tmp, '@' + rsp], capture_output=True, text=True)
-        if r.returncode:
-            raise SystemExit('linker error: ' + ((r.stderr or r.stdout).strip().splitlines() or ['?'])[-1][:300])
+        r = run_tool(CC + ['-shared', '-o', tmp, '@' + rsp])
     else:
         # macOS: ld requires every symbol at link time; a plugin resolved from the dlopen()ing host
         # (the launcher exports the runtime symbols) needs -undefined dynamic_lookup
         darwin = ['-undefined', 'dynamic_lookup'] if sys.platform == 'darwin' else []
-        subprocess.run(['cc', '-shared', '-o', tmp] + darwin + objs, check=True)
+        r = run_tool(['cc', '-shared', '-o', tmp] + darwin + objs)
+    if r.returncode:
+        fail_tool('linker error', r)
+    if not WIN:
+        sys.stdout.write(r.stdout)
+        sys.stderr.write(r.stderr)
     os.replace(tmp, lib)
     try: os.remove(lib + '.load_error')   # the game's note that an earlier library could not be loaded
     except OSError: pass
@@ -264,7 +287,7 @@ def learn(a, work, prg, learned):
     if os.path.exists(lib): shutil.copy2(lib, old)
     build(work, mods, a.jobs)
     print('[4.L] check run ...')
-    log = run_launcher(a.disc, min(a.frames, 1200), ['--recomp', lib])
+    log = run_launcher(a, min(a.frames, 1200), ['--recomp', lib])
     ok = any(l.startswith('headless:') for l in log.splitlines())
     if not ok and os.path.exists(old):
         os.replace(old, lib)
@@ -280,14 +303,27 @@ def main():
                     help='additional training with N frames of random input (0 = off)')
     ap.add_argument('--train-seed', type=int, default=101,
                     help='seed of the random training (deliberately not 1-4 = coverage test)')
+    board = ap.add_mutually_exclusive_group()
+    board.add_argument('--four-player', dest='board', action='store_const', const='--four-player')
+    board.add_argument('--two-player', dest='board', action='store_const', const='--two-player')
     a = ap.parse_args()
-    did = subprocess.run([LAUNCHER, a.disc, '--print-id'], capture_output=True, text=True).stdout.strip()
-    global WAIT_FLAGS                            # bus wait states of the set (compiled into the library, bus.h)
-    w = subprocess.run([LAUNCHER, a.disc, '--print-wait'], capture_output=True, text=True).stdout.split()
-    if len(w) == 3:
-        WAIT_FLAGS = [f'-DNGL_WAIT_ROM={int(w[0])}', f'-DNGL_WAIT_PORT={int(w[1])}', f'-DNGL_WAIT_CARD={int(w[2])}']
+    a.board_args = [a.board] if a.board else []
+    did = subprocess.run([LAUNCHER, a.disc, *a.board_args, '--print-id'],
+                         capture_output=True, text=True, check=True).stdout.strip()
     cache = os.environ.get('XDG_CACHE_HOME') or os.path.join(os.path.expanduser('~'), '.cache')
     work = a.work or os.path.join(cache, 'neogeo-launcher', 'recomp', did)
+    try:
+        recompile(a, work)
+    finally:
+        if not a.work:
+            try: os.remove(os.path.join(work, '.running'))
+            except FileNotFoundError: pass
+
+def recompile(a, work):
+    global WAIT_FLAGS                            # bus wait states of the set (compiled into the library, bus.h)
+    w = subprocess.run([LAUNCHER, a.disc, *a.board_args, '--print-wait'], capture_output=True, text=True).stdout.split()
+    if len(w) == 3:
+        WAIT_FLAGS = [f'-DNGL_WAIT_ROM={int(w[0])}', f'-DNGL_WAIT_PORT={int(w[1])}', f'-DNGL_WAIT_CARD={int(w[2])}']
     prg = os.path.join(work, 'prg'); os.makedirs(prg, exist_ok=True)
     try:   # the lock of whoever started us gets our process id: the library sees whether we still run
         with open(os.path.join(work, '.running'), 'w') as f: f.write(str(os.getpid()))
@@ -305,11 +341,11 @@ def main():
     if a.learn:
         return learn(a, work, prg, learned)
     print('[1] profile run (interpreter) ...')
-    run_launcher(a.disc, a.frames, ['--profile', prof, '--export-prg', prg])
+    run_launcher(a, a.frames, ['--profile', prof, '--export-prg', prg])
     loads, misses = parse_profile(prof)
     if a.train_random:   # random training: overlays that are only loaded during free play
         profr = os.path.join(work, 'profile0r.txt')
-        run_launcher(a.disc, a.train_random, ['--profile', profr, '--export-prg', prg], seed=a.train_seed)
+        run_launcher(a, a.train_random, ['--profile', profr, '--export-prg', prg], seed=a.train_seed)
         lr, mr = parse_profile(profr); loads.update(lr); misses |= mr
     l3, m3 = parse_profile(learned)           # what was learned in game survives every rebuild
     loads.update(l3); misses |= m3
@@ -320,13 +356,13 @@ def main():
         lib = build(work, mods, a.jobs)
         prof = os.path.join(work, f'profile{p}.txt')
         print(f'[4.{p}] run with recompiled code ...')
-        log = run_launcher(a.disc, a.frames, ['--recomp', lib, '--profile', prof, '--export-prg', prg])
+        log = run_launcher(a, a.frames, ['--recomp', lib, '--profile', prof, '--export-prg', prg])
         for l in log.splitlines():
             if l.startswith('recomp:'): print('    ' + l)
         l2, m2 = parse_profile(prof)
         if a.train_random:   # random training: misses, RAM code and overlays from free play
             profr = os.path.join(work, f'profile{p}r.txt')
-            logr = run_launcher(a.disc, a.train_random, ['--recomp', lib, '--profile', profr, '--export-prg', prg],
+            logr = run_launcher(a, a.train_random, ['--recomp', lib, '--profile', profr, '--export-prg', prg],
                                 seed=a.train_seed)
             for l in logr.splitlines():
                 if 'cycles native' in l: print('    (random) ' + l)
@@ -339,16 +375,4 @@ def main():
     print('Done:', lib)
 
 if __name__ == '__main__':
-    try:
-        main()
-    finally:
-        # the launcher's lock (.running in the work folder): gone when the translator ends, also if the library
-        # that started it is no longer running
-        try:
-            did = subprocess.run([LAUNCHER, sys.argv[1], '--print-id'], capture_output=True, text=True).stdout.strip()
-            cache = os.environ.get('XDG_CACHE_HOME') or os.path.join(os.path.expanduser('~'), '.cache')
-            if did and '--work' not in sys.argv:
-                lock = os.path.join(cache, 'neogeo-launcher', 'recomp', did.splitlines()[-1], '.running')
-                if os.path.exists(lock): os.remove(lock)
-        except Exception:
-            pass
+    main()

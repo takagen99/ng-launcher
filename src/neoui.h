@@ -17,7 +17,8 @@
 
 namespace neoui {
 
-enum Key { K_UP = 1, K_DOWN, K_LEFT, K_RIGHT, K_OK, K_BACK, K_PGUP, K_PGDN, K_X, K_Y, K_START };
+enum Key { K_UP = 1, K_DOWN, K_LEFT, K_RIGHT, K_OK, K_BACK, K_PGUP, K_PGDN, K_X, K_Y, K_START,
+           K_SELECT, K_LT, K_RT };
 enum RowKind { ROW_ACTION, ROW_CHOICE, ROW_NUMBER, ROW_PAGE, ROW_HEADER, ROW_INFO };
 
 struct Row {
@@ -37,7 +38,7 @@ struct Page {
     std::function<bool(int key, int sel)> on_key;   /* page-specific keys; true = handled */
     std::string help;                               /* button help; empty = default */
     std::function<std::string()> subtitle;          /* right side of the title line */
-    int sel = -1, top = 0;
+    int sel = -1, top = 0, visible = 1;
 };
 
 const ImU32 COL_WHITE = IM_COL32(255, 255, 255, 255), COL_YELLOW = IM_COL32(255, 214, 0, 255),
@@ -84,7 +85,7 @@ public:
     int selected() const { return pages.empty() ? -1 : pages.back().sel; }
 
 private:
-    struct PadState { bool up, down, left, right, a, b, x, y, lb, rb, start; };
+    struct PadState { bool up, down, left, right, a, b, x, y, lb, rb, start, select, lt, rt; };
     PadState prev_{};
     int rep_dir_ = 0;
     Uint32 rep_next_ = 0;

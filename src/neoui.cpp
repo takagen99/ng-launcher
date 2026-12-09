@@ -204,7 +204,7 @@ bool Menu::key_event(const SDL_Event *e)
     case SDL_SCANCODE_PAGEDOWN: input(K_PGDN); return true;
     case SDL_SCANCODE_RETURN: case SDL_SCANCODE_KP_ENTER: case SDL_SCANCODE_SPACE: if (!rep) input(K_OK); return true;
     case SDL_SCANCODE_BACKSPACE: case SDL_SCANCODE_ESCAPE: if (!rep) input(K_BACK); return true;
-    case SDL_SCANCODE_TAB: if (!rep) input(K_X); return true;
+    case SDL_SCANCODE_TAB: if (!rep) input(K_SELECT); return true;
     case SDL_SCANCODE_F2: if (!rep) input(K_Y); return true;
     default: return false;
     }
@@ -231,6 +231,9 @@ void Menu::poll(const std::vector<SDL_GameController *> &pads)
         s.lb |= SDL_GameControllerGetButton(c, SDL_CONTROLLER_BUTTON_LEFTSHOULDER) != 0;
         s.rb |= SDL_GameControllerGetButton(c, SDL_CONTROLLER_BUTTON_RIGHTSHOULDER) != 0;
         s.start |= SDL_GameControllerGetButton(c, SDL_CONTROLLER_BUTTON_START) != 0;
+        s.select |= SDL_GameControllerGetButton(c, SDL_CONTROLLER_BUTTON_BACK) != 0;
+        s.lt |= SDL_GameControllerGetAxis(c, SDL_CONTROLLER_AXIS_TRIGGERLEFT) > 16000;
+        s.rt |= SDL_GameControllerGetAxis(c, SDL_CONTROLLER_AXIS_TRIGGERRIGHT) > 16000;
     }
     Uint32 now = SDL_GetTicks();
     int dir = s.up ? K_UP : s.down ? K_DOWN : s.left ? K_LEFT : s.right ? K_RIGHT : 0;
@@ -247,12 +250,15 @@ void Menu::poll(const std::vector<SDL_GameController *> &pads)
     if (s.lb && !prev_.lb) input(K_PGUP);
     if (s.rb && !prev_.rb) input(K_PGDN);
     if (s.start && !prev_.start) input(K_START);
+    if (s.select && !prev_.select) input(K_SELECT);
+    if (s.lt && !prev_.lt) input(K_LT);
+    if (s.rt && !prev_.rt) input(K_RT);
     prev_ = s;
 }
 
 void Menu::ignore_held()
 {
-    prev_ = PadState{ true, true, true, true, true, true, true, true, true, true, true };
+    prev_ = PadState{ true, true, true, true, true, true, true, true, true, true, true, true, true, true };
     rep_dir_ = -1;
     rep_next_ = SDL_GetTicks() + 100000;
 }
@@ -298,7 +304,7 @@ void Menu::draw(ImDrawList *dl, ImVec2 pos, ImVec2 size, const Style &st)
     y += 8 * k + lh;   /* one empty line below the bar: room for the scroll arrow */
     float bottom_lines = st.status.empty() ? 2.0f : 3.0f;
     float list_bottom = pos.y + H - (12 + bottom_lines * 12) * k;
-    int visible = std::max(1, (int)((list_bottom - y - 6 * k) / lh));   /* 6 px below the list: down arrow */
+    int visible = pg.visible = std::max(1, (int)((list_bottom - y - 6 * k) / lh));   /* 6 px below the list: down arrow */
     int n = (int)rows.size();
     if (pg.sel >= 0) {
         if (pg.sel < pg.top) pg.top = pg.sel;
