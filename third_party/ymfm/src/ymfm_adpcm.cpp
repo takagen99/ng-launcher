@@ -119,13 +119,18 @@ void adpcm_a_channel::save_restore(ymfm_saved_state &state)
 //  keyonoff - signal key on/off
 //-------------------------------------------------
 
+// STUDIO: KOF98 Anniversary Edition's sample banking, as FinalBurn Neo has it (burn/snd/fm.c): with more than
+// 16 MB of ADPCM-A samples, a channel whose pan/level register ($08+ch) is $F0 or more when its start address is
+// written plays from the 16 MB above. Set by the host (sound.cpp) for sets with V-ROMs over 16 MB only.
+bool ymfm_kof98ae_bank = false;
+
 void adpcm_a_channel::keyonoff(bool on)
 {
 	// QUESTION: repeated key ons restart the sample?
 	m_playing = on;
 	if (m_playing)
 	{
-		m_curaddress = m_regs.ch_start(m_choffs) << m_address_shift;
+		m_curaddress = (m_regs.ch_start(m_choffs) << m_address_shift) + (m_bank ? 0x1000000 : 0);
 		m_curnibble = 0;
 		m_curbyte = 0;
 		m_accumulator = 0;
@@ -341,6 +346,10 @@ void adpcm_a_engine::write(uint32_t regnum, uint8_t data)
 	// store the raw value to the register array;
 	// most writes are passive, consumed only when needed
 	m_regs.write(regnum, data);
+
+	// STUDIO: the KOF98AE bank is taken when a start address is written (as FinalBurn Neo does)
+	if (ymfm_kof98ae_bank && regnum >= 0x10 && regnum < 0x20 && (regnum & 7) < CHANNELS)
+		m_channel[regnum & 7]->m_bank = m_regs.ch_pan_level_raw(regnum & 7) >= 0xf0;
 
 	// actively handle writes to the control register
 	if (regnum == 0x00)

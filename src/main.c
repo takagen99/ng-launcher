@@ -640,6 +640,7 @@ int main(int argc, char **argv)
         fprintf(stderr, "Four-player board is unavailable for this ROM\n");
         return 1;
     }
+    const bool cpu_given = cpu_cli > 0;          /* STUDIO: --cpu-speed on the command line (also 100) */
     if (!headless && !print_id && !print_wait && !print_dips && !extract_dir && !profile_path) {
         /* windowed play: region and soft DIPs from the launcher settings (settings.h), unless given here */
         int reg, dip[10], cnt[2], mvs, free_play, cpu, wide;
@@ -710,6 +711,14 @@ int main(int argc, char **argv)
         extern int ngl_cart; ngl_cart = 1;
         /* STUDIO: widescreen patches the program, so the cached translation does not fit: interpreter */
         if (width_cli > SCREEN_W && widescreen_setup(ngl_game_name, width_cli)) { force_interp = true; auto_recomp = false; }
+        {   /* STUDIO: a widened game that needs a faster 68000 gets it while the CPU speed setting is ORIGINAL */
+            extern int widescreen_cpu_speed(void);
+            int need = widescreen_cpu_speed();
+            if (need > 100 && !cpu_given && cpu_cli <= 100) {   /* (setting ORIGINAL = not chosen) */
+                ngl_set_cpu_speed(need);
+                port_log("widescreen: CPU speed %d %% (the widened game's extra work; set CPU speed to change)\n", need);
+            }
+        }
         game_features_setup(ngl_game_name);
         music_setup(ngl_game_name);
     } else {
@@ -1050,6 +1059,8 @@ int main(int argc, char **argv)
             }
         }
 
+        for (int k = 0; k < nshots; k++)   /* STUDIO: --shot also in windowed play (checking the launcher's own run) */
+            if (shots[k].frame == ng->frame) save_ppm(shots[k].path);
         int hw_, hh_;            /* STUDIO: an HD picture on the screen: hand over the larger frame */
         const uint32_t *hdf = hd_compose(framebuf, ngl_screen_w, SCREEN_H, &hw_, &hh_);
         ngl_present_scale = hdf ? HD_SCALE : 1;

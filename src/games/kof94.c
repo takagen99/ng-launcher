@@ -18,6 +18,7 @@
  * still to do (step by step, docs/KOF94-NOTES.md): the other screens, the text rows. NGL_KOF94_SHIFT=L, NGL_KOF94_COLS=N,
  * NGL_KOF94_CAMLEFT=hex and NGL_KOF94_NOREFRESH are for investigation. */
 #include "widescreen.h"
+#include "platform.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -127,13 +128,19 @@ static bool kof94_patch(const char *set, int width)
         0x4E, 0xF9, 0x00, 0x00, 0x1B, 0x4E };      /* jmp $1B4E */
     /* $1C7E, where the layer drawing reads +$6C: first re-stream one column of the window per frame (the
      * counter is the layer object's unused last byte, +$FF), so columns the stage-start fill ($244C, 32 columns
-     * of map chunks) or the vertical streaming (24 columns) did not cover are right within half a second */
+     * of map chunks) or the vertical streaming (24 columns) did not cover are right within half a second.
+     * A layer's first 4 frames get 8 columns each (all 32): a scene that scrolls by quickly (the intro's "THE",
+     * a stencil over a light layer) otherwise showed its L-1 unfilled columns as bright bars for ~10 frames.
+     * The counter then runs 32-255 and back to 32, so the burst does not come back in a fight. */
     uint8_t r5[] = {
-        IS_WIDE(50),
+        IS_WIDE(78),
         0x48, 0xE7, 0xFF, 0xFE,                    /* movem.l D0-D7/A0-A6,-(A7) */
+        /* loop: */
         0x70, 0x00,                                /* moveq #0,D0 */
         0x10, 0x2C, 0x00, 0xFF,                    /* move.b ($FF,A4),D0 */
         0x52, 0x2C, 0x00, 0xFF,                    /* addq.b #1,($FF,A4) */
+        0x66, 0x06,                                /* bne.s +6 */
+        0x19, 0x7C, 0x00, 0x20, 0x00, 0xFF,        /* move.b #32,($FF,A4): wrapped, stay past the burst */
         0x02, 0x40, 0x00, 0x1F,                    /* andi.w #$1F,D0 */
         (uint8_t)(0x51 | ((2 + L) & 7) << 1), 0x40, /* subq.w #2+L,D0: ring index -2-L .. 29-L */
         0x3A, 0x00,                                /* move.w D0,D5 */
@@ -143,11 +150,18 @@ static bool kof94_patch(const char *set, int width)
         0xE9, 0x48,                                /* lsl.w #4,D0 */
         0x4E, 0xB9, 0x00, 0x00, 0x19, 0x9A,        /* jsr $199A */
         0x4E, 0xB9, 0x00, 0x00, 0x1B, 0x4E,        /* jsr $1B4E */
+        0x28, 0x6F, 0x00, 0x30,                    /* movea.l (48,A7),A4: the layer object, as saved */
+        0x10, 0x2C, 0x00, 0xFF,                    /* move.b ($FF,A4),D0 */
+        0x0C, 0x00, 0x00, 0x20,                    /* cmpi.b #32,D0 */
+        0x62, 0x06,                                /* bhi.s done: past the first 32 frames */
+        0x02, 0x00, 0x00, 0x07,                    /* andi.b #7,D0 */
+        0x66, 0xBA,                                /* bne.s loop (-70): 8 columns per frame */
+        /* done: */
         0x4C, 0xDF, 0x7F, 0xFF,                    /* movem.l (A7)+,D0-D7/A0-A6 */
         0x3E, 0x2C, 0x00, 0x6C, 0x9E, 0x6C, 0x00, 0x6A,  /* the replaced move.w ($6C,A4),D7 / sub.w ($6A,A4),D7 */
         0x4E, 0x75 };                              /* rts */
 #undef IS_WIDE
-    _Static_assert(sizeof r1 <= 0x40 && sizeof r2 <= 0x40 && sizeof r3 <= 0x80 && sizeof r4 <= 0x80 && sizeof r5 <= 0x60, "routine sizes");
+    _Static_assert(sizeof r1 <= 0x40 && sizeof r2 <= 0x40 && sizeof r3 <= 0x80 && sizeof r4 <= 0x80 && sizeof r5 <= 0x80, "routine sizes");
     put(t1, r1, sizeof r1);
     put(t2, r2, sizeof r2);
     put(t3, r3, sizeof r3);
@@ -299,6 +313,25 @@ static int menu_extend(const uint16_t *vram, int base, int first, int cols, cons
     return n_out;
 }
 
+/* the player's painted How to Play margins, loaded once (NULL: none, the background is mirrored instead) */
+extern uint32_t *ngl_png_load(const char *path, int *w, int *h);
+static uint32_t *htp_art;
+static int htp_w;
+static bool howtoplay_art(void)
+{
+    static int tried;
+    if (!tried) {
+        tried = 1;
+        char path[1100];
+        int w = 0, h = 0;
+        snprintf(path, sizeof path, "%s/assets/kof94/bg_howtoplay.png", plat_exe_dir());
+        uint32_t *img = ngl_png_load(path, &w, &h);
+        if (img && w >= 80 + SCREEN_W && h >= SCREEN_H) { htp_art = img; htp_w = w; port_log("kof94: margin art %s\n", path); }
+        else free(img);
+    }
+    return htp_art != NULL;
+}
+
 static int kof94_extend(const uint16_t *vram, int screen_w, NglExtraSprite *out, int max)
 {
     const int margin = (screen_w - SCREEN_W) / 2;
@@ -351,6 +384,12 @@ static int kof94_extend(const uint16_t *vram, int screen_w, NglExtraSprite *out,
         fight = o[0x68] == 0xFF && o[0x60] >= 23 && o[0x60] <= 31 && (o[0x74] | o[0x75] | o[0x76] | o[0x77]) &&
                 (o[0] | o[1] | o[2] | o[3]);
     }
+    /* How to Play (its background's layer object runs $03B948 on that screen only, from the attract or after
+       the level select): the player's painted margins replace every menu layer's columns outside the picture */
+    bool htp = false;
+    for (int k = 0; k < 0x30 && !htp; k++) htp = rd32w(0x108000 + k * 0x100 + 0x7C) == 0x03B948;
+    htp = htp && howtoplay_art();
+    if (htp) { ngl_margin_art = htp_art; ngl_margin_art_w = htp_w; ngl_margin_art_x0 = 80; }
     for (int k = 0; k < 0x30; k++) {
         uint8_t *o = ng->ram + 0x108000 + k * 0x100 + 0x7C;
         if (o[0x68] != 0xFF || !o[0x60] || o[0x60] > 32) continue;
@@ -358,6 +397,16 @@ static int kof94_extend(const uint16_t *vram, int screen_w, NglExtraSprite *out,
         if (!(o[0] | o[1] | o[2] | o[3])) continue;                    /* no routine: not in use */
         int base = o[0x6A] << 8 | o[0x6B];
         if (base < 1 || base + 32 > 381) continue;
+        /* How to Play's background (its layer object runs $03B948 on that screen only): the player's painted
+           margins (assets/kof94/bg_howtoplay.png, 480 x 224, the board's picture at X 80), drawn by the
+           renderer in full colour under the sprites; the layer's own columns outside the picture are hidden */
+        if (htp) {
+            for (int i = 0; i < 32; i++) {
+                int n = base + i, x = sx[n] >= 448 ? sx[n] - 512 : sx[n];
+                if (srows[n] && (x <= -16 || x >= SCREEN_W)) ngl_slot_hide[n] = 1;
+            }
+            continue;
+        }
         if (fight) {                                    /* a band over the stage only; the layer left as it is */
             n_out = menu_extend(vram, base, o[0x6C] << 8 | o[0x6D], o[0x60], sx, srows, margin, true, out, n_out, max);
             continue;
@@ -375,8 +424,7 @@ static int kof94_extend(const uint16_t *vram, int screen_w, NglExtraSprite *out,
                 if (n < 1 || n >= 381 || !srows[n]) continue;
                 bool filler = true;                     /* one tile (or none) all the way down */
                 for (int r = 1; r < srows[n] && r < 32 && filler; r++)
-                    filler = vram[n * 64 + r * 2] == vram[n * 64] && vram[n * 64 + r * 2 + 1] == vram[n * 64 + 1];
-                if (filler || same_column(vram, n, m, srows[n])) ngl_slot_hide[n] = 1;
+                    filler = vram[n * 64 + r * 2] == vram[n * 64] && vram[n * 64 + r * 2 + 1] == vram[n * 64 + 1];                if (filler || same_column(vram, n, m, srows[n])) ngl_slot_hide[n] = 1;
             }
         }
         /* the team select's logo ("The King of Fighters '94") is left out, as asked: it shares this layer with the
@@ -430,4 +478,7 @@ const WideModule wide_kof94 = {
     .extend = kof94_extend,
     .frame = NULL,
     .shadow_palette = -1,
+    /* fights in widescreen on the original clock lose 6-8 % of their frames to slowdown (52 and 64 of 800 frames
+       from two fights' states; 10 in 4:3). 125 % still left 2-7 lag frames, 150 % none */
+    .wide_cpu_speed = 150,
 };

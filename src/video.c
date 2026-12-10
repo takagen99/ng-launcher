@@ -75,6 +75,7 @@ void video_init(const char *lo_rom_path)
     build_color_lut();
     build_hzoom();
     if (getenv("NGL_WATCH_VRAM")) watch_vram = (int)strtol(getenv("NGL_WATCH_VRAM"), NULL, 16);
+    if (getenv("NGL_DEFLICKER")) ngl_deflicker = atoi(getenv("NGL_DEFLICKER"));   /* STUDIO: diagnostics, 0 = off */
     const char *pl = getenv("NGL_SPR_PLANES");
     if (ng->sys == SYS_AES) {          /* C-ROM pairs byte-interleaved: planes 0,2,1,3 (Geolith geo_lspc.c) */
         static const int cart_planes[4] = { 0, 2, 1, 3 };
@@ -157,8 +158,46 @@ void video_lspc_write(uint32_t a, uint16_t v)
     }
 }
 
+/* STUDIO diagnostics (art extraction): NGL_SLOTDUMP=F prints the sprite chains of frame F (slot, X, Y, height,
+   palette of the first tile, chain length); NGL_HIDE_SLOTS=a-b,c-d leaves those slots out; NGL_NO_FIX=1 leaves the
+   FIX layer out */
+static uint8_t diag_hide[512];
+static int extra_at[MAX_SPRITES + 1];   /* (tentative: defined with the widescreen state below) */
+static int diag_nofix = -1;
+static void diag_init(void)
+{
+    if (diag_nofix >= 0) return;
+    diag_nofix = getenv("NGL_NO_FIX") != NULL;
+    const char *h = getenv("NGL_HIDE_SLOTS");
+    while (h && *h) {
+        char *e; long a = strtol(h, &e, 10), b = a;
+        if (*e == '-') b = strtol(e + 1, &e, 10);
+        for (long i = a; i <= b && i < 512; i++) if (i >= 0) diag_hide[i] = 1;
+        h = *e == ',' ? e + 1 : NULL;
+    }
+}
+static void diag_slotdump(void)
+{
+    static long at = -2;
+    if (at == -2) { const char *e = getenv("NGL_SLOTDUMP"); at = e ? atol(e) : -1; }
+    if (at < 0 || (long)ng->frame != at) return;
+    for (int n = 1; n < MAX_SPRITES; n++) {
+        uint16_t scb3 = ng->vram[0x8200 + n];
+        if (scb3 & 0x40) continue;
+        int len = 1; while (n + len < MAX_SPRITES && (ng->vram[0x8200 + n + len] & 0x40)) len++;
+        int rows = scb3 & 0x3F;
+        if (!rows) continue;
+        port_log("slot %3d-%3d x %3d y %3d rows %2d pal %02x tile %05x hide %d dx %d rowmask %08x bare %d extra %d\n",
+                 n, n + len - 1, ng->vram[0x8400 + n] >> 7, (0x200 - (scb3 >> 7)) & 0x1FF, rows,
+                 ng->vram[n * 64 + 1] >> 8, (unsigned)(ng->vram[n * 64] | (uint32_t)(ng->vram[n * 64 + 1] & 0xF0) << 12),
+                 ngl_slot_hide[n], ngl_slot_dx[n], (unsigned)ngl_slot_rowmask[n], ngl_slot_bare[n],
+                 extra_at[n + 1] - extra_at[n]);
+    }
+}
+
 void video_end_frame(void)
 {
+    diag_slotdump();
     if (!(ng->lspc_mode & 0x08)) {
         if (ng->anim_timer == 0) {
             ng->anim_counter++;
@@ -199,6 +238,7 @@ int      ngl_shadow_palette = -1;        /* set by a game module (KOF98: $FE), -
 int      ngl_shadow_strength = 50;       /* percent of black under a shadow */
 static uint16_t own_h1[MAX_SCREEN_W * SCREEN_H], own_h2[MAX_SCREEN_W * SCREEN_H];
 static uint8_t  idx_h1[MAX_SCREEN_W * SCREEN_H];   /* the colour's index in its palette a frame ago */
+static uint8_t  idx_h2[MAX_SCREEN_W * SCREEN_H];   /* ... and two frames ago */
 static uint32_t raw_h1[MAX_SCREEN_W * SCREEN_H];
 static int hist_w;
 
@@ -218,6 +258,8 @@ uint32_t ngl_hide_tile_lo, ngl_hide_tile_hi;
 uint32_t ngl_slot_rowmask[384];
 uint32_t ngl_fix_spread;
 int      ngl_fill_s0 = 0, ngl_fill_s1 = -1;
+const uint32_t *ngl_margin_art;
+int      ngl_margin_art_w, ngl_margin_art_x0;
 static int fill_l[SCREEN_H], fill_r[SCREEN_H];   /* per line: the fill's first and last pixel in the 320 columns */
 
 /* copies of sprite columns asked for this frame, grouped by the sprite they copy */
@@ -238,6 +280,7 @@ static void collect_extra(void)
     memset(ngl_slot_rowmask, 0, sizeof ngl_slot_rowmask);
     ngl_fix_spread = 0;
     ngl_fill_s0 = 0; ngl_fill_s1 = -1;
+    ngl_margin_art = NULL;
     int n = ngl_extend && ngl_screen_w > SCREEN_W ? ngl_extend(ng->vram, ngl_screen_w, got, MAX_EXTRA) : 0;
     if (n > MAX_EXTRA) n = MAX_EXTRA;
     int count[MAX_SPRITES + 1] = { 0 };
@@ -475,6 +518,7 @@ static void render_sprites(int vpos)
                 if (invert) zline ^= 0xFF;
             }
             if (ngl_slot_hide[n]) continue;          /* STUDIO: a widescreen module hid it (not counted by the parse) */
+            if (diag_hide[n]) continue;              /* (diagnostics, NGL_HIDE_SLOTS) */
             const bool portrait = ngl_hd.active && n >= ngl_hd.slot0 && n <= ngl_hd.slot1;
             uint16_t *dline = line, *dslot = lslot;  /* where this sprite's pixels go */
             if (hdsplit && !portrait && n >= ngl_hd.cover0 && n < ngl_hd.slot0) { dline = tline; dslot = tslot; }
@@ -585,7 +629,8 @@ void video_render_line(int vpos, uint32_t *fb)
         pidx[i] = line[i] ? (uint8_t)(line[i] & 15) : 0xFF;
     }
 
-    if (!ng->fix_disable) {
+    diag_init();
+    if (!ng->fix_disable && !diag_nofix) {
         int row = (vpos >> 3) & 31, py = vpos & 7;
         /* cartridge with S data > 128 KiB: row/column banks (MAME neogeo_spr.cpp, BSD-3) */
         bool banked = ng->sys == SYS_AES && ng->fix_size > 0x20000 && cart_fix_banktype;
@@ -657,6 +702,17 @@ void video_render_line(int vpos, uint32_t *fb)
     /* picture column x is line pixel 14 + (x - margin): the margins are read just before and after the picture */
     if (nplog) for (int x = 0; x < W; x++) fb[x] = color_lut[pal_at(ng->pal_bank, pix[x], 14 + x - margin)];
     else for (int x = 0; x < W; x++) fb[x] = color_lut[pal[pix[x]]];
+    /* STUDIO: a game module's painted margins, in full colour, where no sprite or text covers the margin */
+    if (ngl_margin_art && margin > 0 && vpos >= FIRST_VIS_LINE && vpos < FIRST_VIS_LINE + SCREEN_H) {
+        const uint32_t *row = ngl_margin_art + (size_t)(vpos - FIRST_VIS_LINE) * ngl_margin_art_w;
+        for (int x = 0; x < margin; x++) {
+            int ax = ngl_margin_art_x0 - margin + x;
+            if (own[x] == 0xFFFF && ax >= 0 && ax < ngl_margin_art_w && (row[ax] >> 24)) fb[x] = row[ax] | 0xFF000000u;
+            int xr = margin + SCREEN_W + x;
+            ax = ngl_margin_art_x0 + SCREEN_W + x;
+            if (own[xr] == 0xFFFF && ax >= 0 && ax < ngl_margin_art_w && (row[ax] >> 24)) fb[xr] = row[ax] | 0xFF000000u;
+        }
+    }
 
     int L = vpos - FIRST_VIS_LINE;
     /* STUDIO: HD picture: mark what lies above it (the fix layer, sprites after its slots) */
@@ -671,18 +727,43 @@ void video_render_line(int vpos, uint32_t *fb)
         }
         uint16_t *h1 = own_h1 + L * W, *h2 = own_h2 + L * W;
         uint32_t *r1 = raw_h1 + L * W;
-        uint8_t *i1 = idx_h1 + L * W;
+        uint8_t *i1 = idx_h1 + L * W, *i2 = idx_h2 + L * W;
+        /* which sprite palettes were on screen in each of the last frames ([0] = this frame, being counted) */
+        static uint32_t pcnt[4][256];
+        if (L == 0) { memmove(pcnt[1], pcnt[0], 3 * sizeof pcnt[0]); memset(pcnt[0], 0, sizeof pcnt[0]); }
+        for (int x = 0; x < W; x++) if (own[x] < 0x100) pcnt[0][own[x]]++;
         for (int x = 0; x < W; x++) {
             uint16_t o0 = own[x], o1 = h1[x], o2 = h2[x];
             uint32_t cur = fb[x];
             /* (a palette flash - the same art in another palette every other frame, as KOF94's MAX mode - keeps
-               the colour index: not flicker) */
-            if (o0 == o2 && o1 != o0 && (o0 < 0x100 || o1 < 0x100) && pidx[x] != i1[x]) {
+               the colour index: not flicker. A flickering object stays put, so two frames ago the pixel had the
+               same colour index too. And as a whole it is on screen every other frame only: its palette alternates
+               between present and absent over the last frames. Moving art - KOF94's scrolling intro letters (letter
+               / gap / next letter in the same palette), KOF98's zooming "GO!" - is on screen in every frame and is
+               not flicker either. The shadow palette is taken as it is: both players' shadows share it and may
+               take turns.) */
+            /* (the colour index tells a palette flash only where both palettes come and go, in turns: a box
+               blinking over steady art - KOF94's How to Play text box - may share a colour index with it) */
+            bool alt0 = o0 < 0x100 && (pcnt[1][o0] > 0) != (pcnt[2][o0] > 0) && (pcnt[2][o0] > 0) != (pcnt[3][o0] > 0);
+            bool alt1 = o1 < 0x100 && (pcnt[1][o1] > 0) != (pcnt[2][o1] > 0) && (pcnt[2][o1] > 0) != (pcnt[3][o1] > 0);
+            bool cand = o0 == o2 && o1 != o0 && (o0 < 0x100 || o1 < 0x100) && pidx[x] == i2[x] &&
+                        (pidx[x] != i1[x] || !(alt0 && alt1));
+            if (cand) {   /* the flickering one of the two (the other is what lies under it, steady) */
+                bool flick = false;
+                for (int s = 0; s < 2 && !flick; s++) {
+                    int p = s ? o1 : o0;
+                    if (p >= 0x100) continue;
+                    bool p1 = pcnt[1][p] > 0, p2 = pcnt[2][p] > 0, p3 = pcnt[3][p] > 0;
+                    flick = p == ngl_shadow_palette || (p1 != p2 && p2 != p3);
+                }
+                cand = flick;
+            }
+            if (cand) {
                 if ((int)o0 == ngl_shadow_palette) fb[x] = darken(r1[x], ngl_shadow_strength);
                 else if ((int)o1 == ngl_shadow_palette) fb[x] = darken(cur, ngl_shadow_strength);
                 else fb[x] = mix50(cur, r1[x]);
             }
-            h2[x] = o1; h1[x] = o0; r1[x] = cur; i1[x] = pidx[x];
+            h2[x] = o1; h1[x] = o0; r1[x] = cur; i2[x] = i1[x]; i1[x] = pidx[x];
         }
     }
 
@@ -719,6 +800,21 @@ void video_render_line(int vpos, uint32_t *fb)
 
     if (ng->shadow)
         for (int x = 0; x < W; x++) fb[x] = (fb[x] >> 1 & 0x7F7F7F) | 0xFF000000u;
+
+    /* diagnostics: NGL_LAGCOUNT=from:to counts frames identical to the one before (the game skipped an update:
+       slowdown) and prints the count at frame "to" */
+    if (L == SCREEN_H - 1) {
+        static long lag_from = -2, lag_to; static uint64_t lag_prev; static int lag_n, lag_frames;
+        if (lag_from == -2) { const char *e = getenv("NGL_LAGCOUNT"); lag_from = -1; if (e) { lag_from = atol(e); const char *c = strchr(e, ':'); lag_to = c ? atol(c + 1) : lag_from + 600; } }
+        if (lag_from >= 0 && (long)ng->frame >= lag_from && (long)ng->frame <= lag_to) {
+            const uint32_t *frame = fb - (size_t)(SCREEN_H - 1) * W;
+            uint64_t h = 1469598103934665603ull;
+            for (size_t i = 0; i < (size_t)W * SCREEN_H; i++) h = (h ^ frame[i]) * 1099511628211ull;
+            if ((long)ng->frame > lag_from) { lag_frames++; lag_n += h == lag_prev; }
+            lag_prev = h;
+            if ((long)ng->frame == lag_to) port_log("lagcount: %d of %d frames repeated (frames %ld-%ld)\n", lag_n, lag_frames, lag_from, lag_to);
+        }
+    }
 
     /* STUDIO: the last line: a solid fill continues into the margins. On each line it reaches the edge of the
        320 columns, it goes on to where its own edge (a straight line fitted through the lines where that edge

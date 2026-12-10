@@ -48,10 +48,17 @@ int widescreen_width_setting(int choice)
     return w[choice < 0 || choice > 3 ? 0 : choice];
 }
 
+/* the widened game does more work per frame (wider layers, more columns streamed); where that runs past the
+   frame on the original 68000 clock (KOF94 in fights, with its cartridge wait states), the module names the
+   speed that keeps it out of slowdown: used while the game's CPU speed setting is ORIGINAL (main.c) */
+static int wide_cpu;
+int widescreen_cpu_speed(void) { return wide_cpu; }
+
 bool widescreen_setup(const char *set, int width)
 {
     ngl_screen_w = SCREEN_W;
     ngl_extend = NULL;
+    wide_cpu = 0;
     if (width <= SCREEN_W) return false;
     if (width > MAX_SCREEN_W) width = MAX_SCREEN_W;
     width &= ~1;
@@ -59,7 +66,7 @@ bool widescreen_setup(const char *set, int width)
     bool ok = false;
     if (m && m->patch) {
         ok = m->patch(set, width);
-        if (ok) ngl_extend = m->extend;
+        if (ok) { ngl_extend = m->extend; wide_cpu = m->wide_cpu_speed; }
     } else port_log("widescreen: %s has %s\n", set, m ? "a module without patches yet" : "no widescreen module");
     if (!ok && (ngl_wide_experimental || getenv("NGL_WIDE_EXPERIMENTAL"))) {
         ok = true;

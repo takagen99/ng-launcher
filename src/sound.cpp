@@ -58,6 +58,8 @@ extern "C" int sound_output_rate(void) { return OUT_RATE; }
 extern "C" void sound_init(void)
 {
     ym = new ymfm::ym2610(ymif);
+    /* STUDIO: KOF98 Anniversary Edition banks its new samples past 16 MB (ymfm_adpcm.cpp); only sets that big */
+    ymfm::ymfm_kof98ae_bank = ng->sys == SYS_AES && ng->vroma_size > 0x1000000;
     ym->reset();
     ym_rate = ym->sample_rate((uint32_t)YM_CLOCK);
     /* cycles per sample as an integer (YM2610: 144): samples per line are thus exact and independent of the
@@ -144,6 +146,11 @@ static void io_write(uint8_t port, uint8_t v)
     case 0x04: case 0x05: case 0x06: case 0x07:
         if (!(port & 1)) ym_latch[(port >> 1) & 1] = v;
         else if (ngl_ym_write_hook) ngl_ym_write_hook((port >> 1) & 1, ym_latch[(port >> 1) & 1], v);
+        if (!(port & 1)) {} else {          /* investigation: NGL_YM_RAW=file logs port B (ADPCM-A) writes */
+            static FILE *raw; static int tried;
+            if (!tried) { tried = 1; if (getenv("NGL_YM_RAW")) raw = fopen(getenv("NGL_YM_RAW"), "w"); }
+            if (raw && (port >> 1) & 1) fprintf(raw, "%llu %02X %02X%c", (unsigned long long)ng->frame, ym_latch[1], v, 10);
+        }
         ym->write(port & 3, v); snd_stat_ymw++; break;
     case 0x0C: ng->sound_reply = v; break;
     case 0x00: ng->sound_cmd = 0; break;   /* clears the command latch */
@@ -261,10 +268,16 @@ extern "C" void sound_end_frame(void)
         }
         int32_t cl, cr;
         cdda_next(&cl, &cr);
+        {   /* investigation: NGL_PCM_OUT=file.raw writes the mixed output (16-bit stereo 44.1 kHz) */
+            static FILE *pf; static int tried;
+            if (!tried) { tried = 1; if (getenv("NGL_PCM_OUT")) pf = fopen(getenv("NGL_PCM_OUT"), "wb"); }
+            if (pf) { int16_t o2[2] = { clamp16(yl + (cl * 3) / 4), clamp16(yr + (cr * 3) / 4) }; fwrite(o2, 2, 2, pf); if (ng->frame % 60 == 0) fflush(pf); }
+        }
         size_t next = (ring_w + 2) % out_ring.size();
-        if (next == ring_r) break; /* buffer full */
+        if (next == ring_r) continue; /* buffer full: dropped */
         out_ring[ring_w] = clamp16(yl + (cl * 3) / 4);
         out_ring[ring_w + 1] = clamp16(yr + (cr * 3) / 4);
+
         ring_w = next;
     }
     ym_buf.clear();

@@ -180,6 +180,10 @@ extern uint8_t  ngl_slot_bare[384];   /* non-zero: only its copies are drawn thi
 extern uint32_t ngl_hide_tile_lo, ngl_hide_tile_hi;   /* STUDIO: tiles in [lo, hi) are not drawn this frame */
 extern uint32_t ngl_slot_rowmask[384];               /* STUDIO: per slot, its tile rows (bit n: row n) not drawn this frame */
 extern uint32_t ngl_fix_spread;
+extern const uint32_t *ngl_margin_art;   /* STUDIO: a full-colour picture (ARGB) for the margins this frame, under every
+                                            sprite: ngl_margin_art_w x 224, the board's picture at X ngl_margin_art_x0
+                                            (a 480-wide template: 80); NULL none (set by a game module each frame) */
+extern int      ngl_margin_art_w, ngl_margin_art_x0;
 extern int      ngl_fill_s0, ngl_fill_s1;   /* STUDIO: sprite slots of a solid fill (a flash) that continues into the
                                                margins along its own edges; s1 < s0: none (video.c) */
 /* widescreen.c: patches the loaded set for `width` (> SCREEN_W); false (and width 320) if the set has no

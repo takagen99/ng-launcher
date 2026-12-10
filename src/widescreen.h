@@ -11,7 +11,10 @@ typedef struct {
     void (*frame)(const uint16_t *vram, int screen_w);   /* every frame at any width (HD pictures) */
     int  shadow_palette;                              /* flickering shadows, -1 none */
     bool no_deflicker;                                /* flicker to transparency misreads this game (palette flashes) */
+    int  wide_cpu_speed;                              /* 68000 speed (percent) the widened game needs, 0 = original */
 } WideModule;
+
+int widescreen_cpu_speed(void);                      /* the active module's wide_cpu_speed (widescreen on), else 0 */
 
 extern const WideModule wide_kof98, wide_kof94;
 extern bool ngl_wide_experimental;                    /* widen games without a working module, unpatched */

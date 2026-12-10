@@ -65,6 +65,8 @@ class adpcm_b_engine;
 //        20-25 xxxxxxxx End address (low)
 //        28-2D xxxxxxxx End address (high)
 //
+extern bool ymfm_kof98ae_bank;    // STUDIO: KOF98AE sample banking (ymfm_adpcm.cpp)
+
 class adpcm_a_registers
 {
 public:
@@ -103,6 +105,7 @@ public:
 	uint32_t ch_pan_left(uint32_t choffs) const         { return bitfield(m_regdata[choffs + 0x08], 7); }
 	uint32_t ch_pan_right(uint32_t choffs) const        { return bitfield(m_regdata[choffs + 0x08], 6); }
 	uint32_t ch_instrument_level(uint32_t choffs) const { return bitfield(m_regdata[choffs + 0x08], 0, 5); }
+	uint32_t ch_pan_level_raw(uint32_t choffs) const    { return m_regdata[choffs + 0x08]; }   // STUDIO
 	uint32_t ch_start(uint32_t choffs) const            { return m_regdata[choffs + 0x10] | (m_regdata[choffs + 0x18] << 8); }
 	uint32_t ch_end(uint32_t choffs) const              { return m_regdata[choffs + 0x20] | (m_regdata[choffs + 0x28] << 8); }
 
@@ -156,6 +159,9 @@ private:
 	uint32_t m_curnibble;                 // index of the current nibble
 	uint32_t m_curbyte;                   // current byte of data
 	uint32_t m_curaddress;                // current address
+public:
+	uint32_t m_bank = 0;                  // STUDIO: KOF98AE sample bank (see ymfm_kof98ae_bank)
+private:
 	int32_t m_accumulator;                // accumulator
 	int32_t m_step_index;                 // index in the stepping table
 	adpcm_a_registers &m_regs;            // reference to registers

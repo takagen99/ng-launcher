@@ -37,6 +37,9 @@ static void note_sample(int idx)
 
 static void ym_hook(int part, uint8_t reg, uint8_t val)
 {
+    static FILE *raw; static int tried;     /* investigation: NGL_YM_LOG=file logs every register write with the code */
+    if (!tried) { tried = 1; if (getenv("NGL_YM_LOG")) raw = fopen(getenv("NGL_YM_LOG"), "w"); }
+    if (raw) fprintf(raw, "%02X %d %02X %02X%c", cur_code & 0xFF, part, reg, val, 10);
     if (part == 1) {
         if (reg < 0x30) a_reg[reg] = val;
         if (reg == 0x00 && !(val & 0x80))              /* key on: bit n = channel n */

@@ -152,6 +152,16 @@ int studio_cli(int argc, char **argv)
                 free(img);
             }
             i++;
+        } else if (!strcmp(a, "--export-adpcm")) {           /* --export-adpcm START:END:file.wav (hex, V-ROM A) */
+            unsigned st, en; char path[600];
+            if (sscanf(v, "%x:%x:%599s", &st, &en, path) == 3 && en > st && en <= ng->vroma_size) {
+                size_t bytes = en - st;
+                int16_t *pcm = malloc(bytes * 2 * sizeof *pcm);
+                size_t n = pcm ? adpcma_decode(ng->vroma + st, bytes, pcm) : 0;
+                fprintf(stderr, "adpcm %06x-%06x -> %s: %s\n", st, en, path, pcm && wav_write(path, pcm, n, 1, 18518) ? "ok" : "failed");
+                free(pcm);
+            }
+            i++;
         } else if (!strcmp(a, "--pal-find")) {               /* --pal-find (after --shot): each palette in use, found in the P-ROM */
             const uint16_t *pal = ng->pal[ng->pal_bank];
             for (int p = 0; p < 256; p++) {
