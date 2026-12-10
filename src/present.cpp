@@ -37,6 +37,7 @@ static PFNGLBLITFRAMEBUFFERPROC p_glBlitFramebuffer;
 #include "imgui_impl_opengl3.h"
 #include "imgui_impl_sdl2.h"
 #include "settings.h"
+#include "fullscreen.h"
 #include "ngcd.h"
 #include "neoui.h"
 #include "controls_ui.h"
@@ -65,6 +66,7 @@ extern "C" {
 int present_state_slot(void);
 void present_state_slot_step(int d);
 void present_state_done(int action, bool ok, const char *msg);
+void present_auto_load_state(void);
 void present_notify(const char *msg);
 size_t hle_dips_text(char *buf, size_t n);
 const char *cart_title(const char *set, const char **year, const char **maker);
@@ -219,6 +221,16 @@ bool game_dirty = false;          /* region/DIPs changed: needs a restart */
 
 void say(const std::string &s) { toast = s; toast_until = SDL_GetTicks() + 4000; }
 
+bool game_is_fullscreen()
+{
+    return (SDL_GetWindowFlags(win) & SDL_WINDOW_FULLSCREEN) != 0;
+}
+
+void set_game_fullscreen(bool enabled)
+{
+    if (const char *message = set_window_fullscreen(win, enabled, cfg.exclusive_fullscreen)) say(message);
+}
+
 void free_chain()
 {
     if (chain) libra.chain_free(&chain);
@@ -301,6 +313,7 @@ void save_all()
     /* re-read the global file first: the library frontend may have changed other entries meanwhile */
     ngl::Settings disk = ngl::load_settings();
     disk.fullscreen = cfg.fullscreen;
+    disk.exclusive_fullscreen = cfg.exclusive_fullscreen;
     disk.scale_mode = cfg.scale_mode; disk.aspect = cfg.aspect; disk.smooth = cfg.smooth; disk.volume = cfg.volume;
     disk.fullscreen_integer_scale = cfg.fullscreen_integer_scale;
     disk.picture_width = cfg.picture_width;
@@ -913,12 +926,19 @@ void display_page()
         rows.push_back(neoui::choice("FILTER", { "SHARP", "SMOOTH" }, []() { return cfg.smooth ? 1 : 0; },
                                      [](int v) { cfg.smooth = v != 0; menu_dirty = true; }, "used when no shader is active"));
         rows.push_back(neoui::choice("FULLSCREEN", { "OFF", "ON" },
-                                     []() { return (SDL_GetWindowFlags(win) & SDL_WINDOW_FULLSCREEN_DESKTOP) ? 1 : 0; },
-                                     [](int) {
-                                         present_toggle_fullscreen();
-                                         cfg.fullscreen = (SDL_GetWindowFlags(win) & SDL_WINDOW_FULLSCREEN_DESKTOP) != 0;
+                                     []() { return game_is_fullscreen() ? 1 : 0; },
+                                     [](int v) {
+                                         set_game_fullscreen(v != 0);
+                                         cfg.fullscreen = game_is_fullscreen();
                                          menu_dirty = true;
                                      }, "saved for the library and all games; F11 switches only for now"));
+        rows.push_back(neoui::choice("FULLSCREEN MODE", { "BORDERLESS", "EXCLUSIVE" },
+                                     []() { return cfg.exclusive_fullscreen ? 1 : 0; },
+                                     [](int v) {
+                                         cfg.exclusive_fullscreen = v != 0;
+                                         if (game_is_fullscreen()) set_game_fullscreen(true);
+                                         menu_dirty = true;
+                                     }, "shared by the library and games; uses the desktop resolution and refresh rate"));
         rows.push_back(neoui::choice("FRAME RATE", { "ORIGINAL (VRR)", "60 HZ (VSYNC)", "AUTO (EXPERIMENTAL)" },
                                      []() { return cfg.frame_rate; }, [](int v) { cfg.frame_rate = v; menu_dirty = true; },
                                      cfg.frame_rate == 0 ? (ngl_mvs ? "59.19 Hz as on the arcade board; for VRR" : "59.60 Hz as on the console; for VRR")
@@ -1156,9 +1176,9 @@ int present_open(const char *game_path, int scale, bool fullscreen)
     int w = 320 * scale, h = 240 * scale;
     win = SDL_CreateWindow("Neo Geo Launcher", SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED, w, h,
                            SDL_WINDOW_OPENGL | SDL_WINDOW_RESIZABLE | SDL_WINDOW_ALLOW_HIGHDPI |
-                           (fullscreen ? SDL_WINDOW_FULLSCREEN_DESKTOP : 0));
+                           (fullscreen && !cfg.exclusive_fullscreen ? SDL_WINDOW_FULLSCREEN_DESKTOP : 0));
     if (!win) { fprintf(stderr, "SDL_CreateWindow: %s\n", SDL_GetError()); return -1; }
-    if (fullscreen) SDL_SetWindowFullscreen(win, SDL_WINDOW_FULLSCREEN_DESKTOP);   /* Wayland may ignore the flag */
+    if (fullscreen) set_game_fullscreen(true);
     glctx = SDL_GL_CreateContext(win);
 #ifdef _WIN32
     p_glGenFramebuffers = (PFNGLGENFRAMEBUFFERSPROC)SDL_GL_GetProcAddress("glGenFramebuffers");
@@ -1207,7 +1227,7 @@ bool present_menu_active(void) { return menu_open; }
 void present_cursor_sync(void)
 {
     static int shown = -1;
-    int want = win && (SDL_GetWindowFlags(win) & SDL_WINDOW_FULLSCREEN_DESKTOP) ? SDL_DISABLE : SDL_ENABLE;
+    int want = win && game_is_fullscreen() ? SDL_DISABLE : SDL_ENABLE;
     if (want != shown) { SDL_ShowCursor(want); shown = want; }
 }
 
@@ -1222,8 +1242,7 @@ void present_toggle_menu(void)
 
 void present_toggle_fullscreen(void)
 {
-    Uint32 fl = SDL_GetWindowFlags(win) & SDL_WINDOW_FULLSCREEN_DESKTOP;
-    SDL_SetWindowFullscreen(win, fl ? 0 : SDL_WINDOW_FULLSCREEN_DESKTOP);
+    set_game_fullscreen(!game_is_fullscreen());
 }
 
 int present_state_slot(void) { return state_slot; }
@@ -1249,6 +1268,17 @@ void present_state_done(int action, bool ok, const char *msg)
 }
 
 void present_notify(const char *msg) { say(msg); }
+
+void present_auto_load_state(void)
+{
+    if (!cfg.auto_load_state) return;
+    int slot = state_load_latest();
+    if (slot > 0) {
+        state_slot = slot;
+        port_log("Auto-loaded save state slot %d at frame %llu\n", slot, (unsigned long long)ng->frame);
+        present_state_done(4, true, nullptr);
+    } else if (slot < 0) say("COULD NOT AUTO-LOAD A SAVE STATE");
+}
 
 int present_volume(void) { return cfg.volume; }
 

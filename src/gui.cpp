@@ -14,6 +14,7 @@
 #include "imgui_impl_sdlrenderer2.h"
 #include <SDL.h>
 #include "settings.h"
+#include "fullscreen.h"
 #include "neoui.h"
 #include "controls_ui.h"
 
@@ -542,7 +543,8 @@ void launch(const Game &g, bool interpreter)
     std::vector<const char *> av;
     for (auto &a : args) av.push_back(a.c_str());
     av.push_back(nullptr);
-    g_game = plat_spawn(av.data(), nullptr, 0);
+    g_game = plat_spawn(av.data(), nullptr, PLAT_GAME_WINDOW);
+    if (!g_game) launcher_log("play %s: %s", g.path.c_str(), plat_spawn_error());
 }
 
 /* ---------- UI (neoui.h): gamepad/keyboard only, Neo Geo look ---------------------------------------
@@ -555,6 +557,12 @@ neoui::Menu ui;
 SDL_Window *g_win = nullptr;
 std::vector<SDL_GameController *> g_pads;
 bool g_quit = false;
+
+void apply_library_fullscreen()
+{
+    if (const char *message = set_window_fullscreen(g_win, g_cfg.fullscreen, g_cfg.exclusive_fullscreen))
+        ui.say(message);
+}
 
 enum Filter { F_ALL, F_FAVOURITES, F_RECENT, F_CD, F_AES, F_NATIVE, F_NOT_NATIVE, F_COUNT };
 int g_filter = F_ALL;
@@ -720,6 +728,10 @@ void settings_page()
         rows.push_back(neoui::choice("FREE PLAY (ARCADE)", { "OFF", "ON" }, []() { return g_cfg.free_play ? 1 : 0; },
                                      [](int v) { g_cfg.free_play = v != 0; save_settings(); },
                                      "on: START begins a game; off: insert coins first (COIN, or SELECT)"));
+        rows.push_back(neoui::choice("AUTO-LOAD LAST SAVE STATE", { "OFF", "ON" },
+                                     []() { return g_cfg.auto_load_state ? 1 : 0; },
+                                     [](int v) { g_cfg.auto_load_state = v != 0; save_settings(); },
+                                     "resume from the newest usable save state when starting a game"));
         rows.push_back(neoui::number("WINDOW SCALE", []() { return std::to_string(g_cfg.scale) + "X"; },
                                      [](int d) { g_cfg.scale = std::clamp(g_cfg.scale + d, 1, 8); save_settings(); }));
         rows.push_back(neoui::choice("PICTURE WIDTH", { "AUTO", "304 PIXELS", "320 PIXELS" },
@@ -728,8 +740,15 @@ void settings_page()
         rows.push_back(neoui::choice("START FULLSCREEN", { "OFF", "ON" }, []() { return g_cfg.fullscreen ? 1 : 0; },
                                      [](int v) {
                                          g_cfg.fullscreen = v != 0; save_settings();
-                                         SDL_SetWindowFullscreen(g_win, g_cfg.fullscreen ? SDL_WINDOW_FULLSCREEN_DESKTOP : 0);
+                                         apply_library_fullscreen();
                                      }, "library and games; also in the in-game menu"));
+        rows.push_back(neoui::choice("FULLSCREEN MODE", { "BORDERLESS", "EXCLUSIVE" },
+                                     []() { return g_cfg.exclusive_fullscreen ? 1 : 0; },
+                                     [](int v) {
+                                         g_cfg.exclusive_fullscreen = v != 0;
+                                         save_settings();
+                                         if (g_cfg.fullscreen) apply_library_fullscreen();
+                                     }, "shared by the library and games"));
         rows.push_back(neoui::page_row("CONTROLS", []() {
             controls::open(ui, g_cfg.input, []() { save_settings(); }, library_pad_name);
         }, "keyboard and gamepad bindings"));
@@ -805,10 +824,10 @@ void start_update(bool install)
     update_status = !update_job ? "COULD NOT START THE UPDATER" : install ? "DOWNLOADING UPDATE" : "CHECKING FOR UPDATES";
 }
 
-void poll_update()
+bool poll_update()
 {
     int code;
-    if (!update_job || !plat_poll(update_job, &code)) return;
+    if (!update_job || !plat_poll(update_job, &code)) return false;
     plat_free(update_job);
     update_job = nullptr;
     update_installing = false;
@@ -825,6 +844,7 @@ void poll_update()
     } else {
         update_status = "UPDATE FAILED. SEE " + update_request_path();
     }
+    return true;
 }
 
 void updates_page()
@@ -1117,7 +1137,7 @@ std::string status_line()
     return s;
 }
 
-void draw_ui()
+void draw_ui(Uint32 *redraw_in_ms)
 {
     ImGuiViewport *vp = ImGui::GetMainViewport();
     ImDrawList *dl = ImGui::GetBackgroundDrawList();
@@ -1128,15 +1148,23 @@ void draw_ui()
     st.max_cols = 72;
     st.text_size = g_cfg.text_size;
     st.help = "A:OK  B:BACK  <>:CHANGE";
-    ui.draw(dl, vp->Pos, vp->Size, st);
+    ui.draw(dl, vp->Pos, vp->Size, st, redraw_in_ms);
 }
 
 void play(const std::string &path, bool interpreter)
 {
     Game g = game_copy(path);
     if (g.path.empty()) return;
+    /* Release the display before starting the child. Keep the library visible for the focus handoff. */
+    bool released = (SDL_GetWindowFlags(g_win) & SDL_WINDOW_FULLSCREEN_DESKTOP) == SDL_WINDOW_FULLSCREEN;
+    if (released) {
+        if (const char *message = set_window_fullscreen(g_win, false, false)) { ui.say(message); return; }
+    }
     launch(g, interpreter);
-    SDL_HideWindow(g_win);
+    if (!g_game && released) apply_library_fullscreen();
+#ifndef _WIN32
+    if (g_game) SDL_HideWindow(g_win);
+#endif
 }
 
 } // namespace
@@ -1162,11 +1190,10 @@ int gui_main(const char *argv0)
     if (const char *sz = getenv("NGL_GUI_SIZE")) sscanf(sz, "%dx%d", &win_w, &win_h);   /* test: window size */
     SDL_Window *win = SDL_CreateWindow("Neo Geo Launcher", SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED, win_w, win_h,
                                        SDL_WINDOW_RESIZABLE | SDL_WINDOW_ALLOW_HIGHDPI |
-                                       (g_cfg.fullscreen ? SDL_WINDOW_FULLSCREEN_DESKTOP : 0));
+                                       (g_cfg.fullscreen && !g_cfg.exclusive_fullscreen ? SDL_WINDOW_FULLSCREEN_DESKTOP : 0));
     if (!win) { fprintf(stderr, "SDL_CreateWindow: %s\n", SDL_GetError()); return 1; }
     g_win = win;
-    /* Wayland compositors may ignore the creation flag: set it again once the window exists */
-    if (g_cfg.fullscreen) SDL_SetWindowFullscreen(win, SDL_WINDOW_FULLSCREEN_DESKTOP);
+    if (g_cfg.fullscreen) apply_library_fullscreen();
     SDL_Renderer *ren = SDL_CreateRenderer(win, -1, SDL_RENDERER_PRESENTVSYNC | SDL_RENDERER_ACCELERATED);
     if (!ren) { fprintf(stderr, "SDL_CreateRenderer: %s\n", SDL_GetError()); return 1; }
 
@@ -1209,23 +1236,37 @@ int gui_main(const char *argv0)
     int shot_after = 2000;
     Uint32 shot_t0 = SDL_GetTicks();
     if (shot && strchr(shot, '@')) { shot_after = atoi(strchr(shot, '@') + 1); shot_path.resize(shot_path.find('@')); }
+    bool redraw = true;
+    Uint32 drawn_at = shot_t0 - 16, redraw_in_ms = 1000, drawn_revision = 0;
     while (!done) {
         SDL_Event e;
         {   /* no mouse input in the launcher: hide the pointer in fullscreen (issue #25) */
             static int shown = -1;
-            int want = (SDL_GetWindowFlags(win) & SDL_WINDOW_FULLSCREEN_DESKTOP) ? SDL_DISABLE : SDL_ENABLE;
+            int want = (SDL_GetWindowFlags(win) & SDL_WINDOW_FULLSCREEN) ? SDL_DISABLE : SDL_ENABLE;
             if (want != shown) { SDL_ShowCursor(want); shown = want; }
         }
         while (SDL_PollEvent(&e)) {
             if (e.type == SDL_QUIT && !update_installing) done = true;
-            else if (e.type == SDL_CONTROLLERDEVICEADDED) {
-                if (SDL_GameController *c = SDL_GameControllerOpen(e.cdevice.which)) g_pads.push_back(c);
+            else if (e.type == SDL_RENDER_DEVICE_RESET) {
+                ImGui_ImplSDLRenderer2_DestroyDeviceObjects();
+                redraw = true;
+            } else if (e.type == SDL_WINDOWEVENT || e.type == SDL_RENDER_TARGETS_RESET) {
+                redraw = true;
+            } else if (e.type == SDL_CONTROLLERDEVICEADDED) {
+                if (SDL_GameController *c = SDL_GameControllerOpen(e.cdevice.which)) {
+                    g_pads.push_back(c);
+                    redraw = true;
+                }
             } else if (e.type == SDL_CONTROLLERDEVICEREMOVED) {
                 SDL_GameController *c = SDL_GameControllerFromInstanceID(e.cdevice.which);
-                if (c) { g_pads.erase(std::remove(g_pads.begin(), g_pads.end(), c), g_pads.end()); SDL_GameControllerClose(c); }
+                if (c) {
+                    g_pads.erase(std::remove(g_pads.begin(), g_pads.end(), c), g_pads.end());
+                    SDL_GameControllerClose(c);
+                    redraw = true;
+                }
             } else if (!g_game && !update_installing) ui.key_event(&e);
         }
-        poll_update();
+        if (poll_update()) redraw = true;
         if (g_quit) done = true;
         if (done) break;
         if (g_game) {                             /* a game is running: wait for it */
@@ -1234,14 +1275,23 @@ int gui_main(const char *argv0)
                 plat_free(g_game);
                 g_game = nullptr;
                 if (code == 10) { g_quit = true; continue; }   /* QUIT LAUNCHER in the game (main.c) */
+                Uint32 window_flags = SDL_GetWindowFlags(win);
                 load_settings();                  /* the in-game menu may have changed them */
                 refresh_meta();                   /* play time, last start */
-                SDL_SetWindowFullscreen(g_win, g_cfg.fullscreen ? SDL_WINDOW_FULLSCREEN_DESKTOP : 0);
                 ui.ignore_held();                 /* buttons still held from the game must not act */
-                SDL_ShowWindow(win);
-                SDL_RaiseWindow(win);
+                if (window_flags & SDL_WINDOW_HIDDEN) SDL_ShowWindow(win);
+                if (SDL_GetWindowFlags(win) & SDL_WINDOW_MINIMIZED) SDL_RestoreWindow(win);
+                if (window_flags & (SDL_WINDOW_HIDDEN | SDL_WINDOW_MINIMIZED))
+                    SDL_RaiseWindow(win);
+                apply_library_fullscreen();
                 last_status = 0;
+                redraw = true;
             } else {
+#ifdef _WIN32
+                /* Hiding the active library before the game is foreground can activate another application. */
+                if (!(SDL_GetWindowFlags(win) & SDL_WINDOW_HIDDEN) && plat_game_has_foreground(g_game))
+                    SDL_HideWindow(win);
+#endif
                 poll_jobs();
                 SDL_Delay(50);
                 continue;
@@ -1254,6 +1304,7 @@ int gui_main(const char *argv0)
             test_add_dir = nullptr;
             if (std::find(g_cfg.rom_dirs.begin(), g_cfg.rom_dirs.end(), d) == g_cfg.rom_dirs.end()) g_cfg.rom_dirs.push_back(d);
             save_settings(); rescan(); refresh_meta(); start_id_worker();
+            redraw = true;
         }
         if (now - last_status > 1000) {
             if (!update_installing) poll_jobs();
@@ -1266,19 +1317,37 @@ int gui_main(const char *argv0)
                 for (auto &p : paths) enqueue(p);
             }
             last_status = now;
+            redraw = true;   /* refresh externally changing library and translation status once per second */
         }
 
         if (!update_installing) ui.poll(g_pads);
+        if (g_game) continue;
+
+        Uint32 since_draw = now - drawn_at;
+        Uint32 flags = SDL_GetWindowFlags(win);
+        bool visible = !(flags & (SDL_WINDOW_HIDDEN | SDL_WINDOW_MINIMIZED));
+        bool animation_due = (flags & SDL_WINDOW_INPUT_FOCUS) && since_draw >= redraw_in_ms;
+        bool shot_ready = shot && now - shot_t0 >= (Uint32)shot_after;
+        bool draw_due = redraw || ui.revision() != drawn_revision || animation_due;
+        if (!shot_ready && (!visible || !draw_due || since_draw < 16)) {
+            SDL_Delay(8);   /* keep polling controller input and SDL events independently of drawing */
+            continue;
+        }
+
+        drawn_at = now;
+        redraw_in_ms = 1000;
+        drawn_revision = ui.revision();
+        redraw = false;
         ImGui_ImplSDLRenderer2_NewFrame();
         ImGui_ImplSDL2_NewFrame();
         ImGui::NewFrame();
-        draw_ui();
+        draw_ui(&redraw_in_ms);
         ImGui::Render();
         SDL_RenderSetScale(ren, io.DisplayFramebufferScale.x, io.DisplayFramebufferScale.y);
         SDL_SetRenderDrawColor(ren, 0, 0, 0, 255);
         SDL_RenderClear(ren);
         ImGui_ImplSDLRenderer2_RenderDrawData(ImGui::GetDrawData(), ren);
-        if (shot && SDL_GetTicks() - shot_t0 >= (Uint32)shot_after) {   /* test: NGL_GUI_SHOT=file.bmp[@ms] */
+        if (shot_ready) {   /* test: NGL_GUI_SHOT=file.bmp[@ms] */
             int w, h;
             SDL_GetRendererOutputSize(ren, &w, &h);
             SDL_Surface *sf = SDL_CreateRGBSurfaceWithFormat(0, w, h, 32, SDL_PIXELFORMAT_ARGB8888);
@@ -1288,7 +1357,7 @@ int gui_main(const char *argv0)
             done = true;
         }
         SDL_RenderPresent(ren);
-        Uint32 spent = SDL_GetTicks() - now;      /* cap at ~120 fps when there is no vsync */
+        Uint32 spent = SDL_GetTicks() - now;
         if (spent < 8) SDL_Delay(8 - spent);
     }
 

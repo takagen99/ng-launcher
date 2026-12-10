@@ -32,6 +32,8 @@ struct Settings {
     std::vector<std::string> rom_dirs;
     int scale = 3;                /* initial window scale */
     bool fullscreen = false;
+    bool exclusive_fullscreen = false;
+    bool auto_load_state = false;
     int text_size = 1;            /* library menu text: 0 small, 1 medium, 2 large */
     int region = 0;               /* 0 Japan, 1 USA, 2 Europe */
     bool mvs = false;             /* cartridges in arcade mode (MVS) instead of home mode (AES) */

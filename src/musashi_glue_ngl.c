@@ -1,5 +1,15 @@
 /* access to Musashi's internal STOP state (for comparison with translated code). */
 #include "m68kcpu.h"
+#include <stddef.h>
+#include <string.h>
+
+void ngl_mus_restore_context(const void *src)
+{
+    /* Save states keep Musashi's context layout. Its cycle table and callback
+       pointers at the end belong to the current process. */
+    memcpy(&m68ki_cpu, src, offsetof(m68ki_cpu_core, cyc_instruction));
+}
+
 int  ngl_mus_stopped(void) { return CPU_STOPPED != 0; }
 void ngl_mus_set_stopped(int s) { if (s) CPU_STOPPED |= STOP_LEVEL_STOP; else CPU_STOPPED &= ~STOP_LEVEL_STOP; }
 

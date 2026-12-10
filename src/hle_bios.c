@@ -898,9 +898,113 @@ static void cdda_command(uint8_t cmd, uint8_t track)
 static void eye_frame(void);
 static uint8_t eye_active;
 
+#define CD_DRIVE_READ_CURSOR  0x10F650
+#define CD_DRIVE_WRITE_CURSOR 0x10F651
+#define CD_DRIVE_QUEUE        0x10F472
+#define CD_SECTOR_PENDING     0x10F657
+#define CD_SECTOR_COUNT       0x10F688
+#define CD_DECODER_BUSY       0x10F6B6
+#define CD_READ_MSF           0x10F6C8
+#define CD_SECTOR_HEADER      0x10F6D0
+#define CD_SECTOR_BUFFER      0x111204
+
+static void cd_lba_to_msf(uint8_t *out, uint32_t lba)
+{
+    uint64_t frame = (uint64_t)lba + 150;
+    out[0] = bcd((int)(frame / 4500 % 100));
+    out[1] = bcd((int)(frame / 75 % 60));
+    out[2] = bcd((int)(frame % 75));
+}
+
+/* The BIOS normally services this work-RAM command ring from the drive interrupt.
+   The TOC entries are available directly from the mounted image. */
+static void cd_drive_commands(void)
+{
+    if (!(ng->irq_mask & 0x10)) return;
+    uint8_t cursor = RAM(CD_DRIVE_READ_CURSOR);
+    if (cursor == RAM(CD_DRIVE_WRITE_CURSOR)) return;
+    uint8_t cmd = RAM(CD_DRIVE_QUEUE + cursor);
+    if (cmd != 5 && cmd != 6 && cmd != 9) return;
+    if (ng->trace) port_log("CD drive queue command %02x cursor %02x (frame %llu)\n", cmd, cursor,
+                            (unsigned long long)ng->frame);
+    if (cmd == 5) {                        /* pause, C0C506 */
+        ng->cdda_paused = true;
+        RAM(0x10F649) = 1;
+        RAM(CD_DRIVE_READ_CURSOR)++;
+        return;
+    }
+    if (cmd == 6) {                        /* stop, C0C566 */
+        ng->cdda_track = 0;
+        ng->cdda_paused = false;
+        RAM(0x10F649) = 1;
+        RAM(0x10F64B) = 1;
+        RAM(CD_DRIVE_READ_CURSOR)++;
+        return;
+    }
+    int tracks = disc_track_count();
+    for (int t = 1; t <= tracks; t++) {
+        uint8_t msf[3];
+        cd_lba_to_msf(msf, disc_track_lba(t));
+        memcpy(&RAM(0x10F572 + (t - 1) * 2), msf, 2);
+        memcpy(&RAM(0x10F798 + (t - 1) * 3), msf, 3);
+    }
+    uint8_t leadout[3];
+    cd_lba_to_msf(leadout, disc_track_lba(tracks + 1));
+    memcpy(&RAM(0x10F572 + tracks * 2), leadout, 2);
+    RAM(0x10F64A) = bcd(tracks);
+    RAM(0x10F797) = 1;                    /* track 1 contains data */
+    RAM(0x10FEBB) = 1;                    /* TOC ready */
+    RAM(CD_DRIVE_READ_CURSOR)++;
+}
+
+/* Service BIOS decoder mode $F, where the game consumes one sector at a time
+   from the BIOS scratch buffer. Leave the buffer alone until it requests more. */
+static void cd_decoder_frame(void)
+{
+    if (!(ng->irq_mask & 0x400) || !RAM(CD_DECODER_BUSY) ||
+        !(RAM(CD_SECTOR_PENDING) & 1) || (RAM(0x10FE0F) & 15) != 15) return;
+    uint16_t sectors = rd16(&RAM(CD_SECTOR_COUNT));
+    if (!sectors) {
+        RAM(CD_DECODER_BUSY) = 0;
+        return;
+    }
+    uint8_t *msf = &RAM(CD_READ_MSF);
+    unsigned position[3];
+    for (int i = 0; i < 3; i++)
+        position[i] = (msf[i] >> 4) * 10 + (msf[i] & 15);
+    uint32_t frame = position[0] * 4500 + position[1] * 75 + position[2];
+    uint32_t data_start = 150 + disc_track_lba(1);
+    if (frame < data_start || !disc_read_sector(frame - data_start, &RAM(CD_SECTOR_BUFFER))) return;
+    if (ng->trace) port_log("CD decoder read LBA %u, %u sectors left (frame %llu)\n",
+                           frame - data_start, sectors - 1, (unsigned long long)ng->frame);
+    memcpy(&RAM(CD_SECTOR_HEADER), msf, 3);
+    RAM(CD_SECTOR_HEADER + 3) = 1;
+    cd_lba_to_msf(msf, frame - 149);
+    wr16(&RAM(CD_SECTOR_COUNT), --sectors);
+    if (!sectors) RAM(CD_DECODER_BUSY) = 0;
+    RAM(0x10FDC2) = 0;
+}
+
+static void cd_init_low_level(void)
+{
+    uint32_t lba, sectors;
+    disc_root_info(&lba, &sectors);
+    wr16(&RAM(0x10F6A6), sectors <= UINT16_MAX ? (uint16_t)sectors : 0);
+    cd_lba_to_msf(&RAM(0x10F6A8), disc_track_lba(1) + lba);
+    cd_dma_reset();
+    /* The BIOS stages the first program sector before publishing the game vectors. */
+    memcpy(&RAM(0x110004), ng->ram, 2048);
+    wr32(&RAM(0x11C808), 0xC0C760);
+    wr32(&RAM(0x11C80C), 0xC0C814);
+}
+
 void hle_frame(void)
 {
     if (eye_active) eye_frame();
+    if (ng->sys == SYS_CD) {
+        cd_drive_commands();
+        cd_decoder_frame();
+    }
     if (ng->trace && ng->frame % 300 == 0)
         port_log("CDDA state track=%d paused=%d loop=%d pos=%u/%u (frame %llu)\n", ng->cdda_track, ng->cdda_paused,
                  ng->cdda_loop, ng->cdda_pos, ng->cdda_len, (unsigned long long)ng->frame);
@@ -1592,6 +1696,10 @@ void hle_instr_hook(unsigned int pc)
     if (ng->sys == SYS_AES && (pc == 0xC0044A || pc == 0xC00450 || pc == 0xC00468 || pc == 0xC0046E))
         m68k_set_reg(M68K_REG_A5, 0x10F300);
     switch (pc) {
+    case 0xC0C760:
+    case 0xC0C814: /* Optional CD BIOS loading display callbacks */
+        if (ng->sys == SYS_CD) { do_rts(); return; }
+        break;
     case 0xC00444: /* SYSTEM_RETURN: like the CD BIOS -> user mode 1, request 2 (title/demo) */
     case HLE_RET_DEMO_END: /* arcade mode: the demo ended for a coin -> title */
         system_return_ex(pc == HLE_RET_DEMO_END, false);
@@ -1732,6 +1840,13 @@ static void gen_bios_tables(void)
     for (int a = 0x402; a + 6 <= (ng->sys == SYS_AES ? 0x480 : 0x58E); a += 6) {
         wr16(&b[a], 0x4EF9); wr16(&b[a + 2], 0x00C0); wr16(&b[a + 4], (uint16_t)a);
     }
+    if (ng->sys == SYS_CD) {
+        /* Games can install handlers by reading the vector and following its jump entry. */
+        wr32(&b[0x54], 0xC004F2);
+        wr32(&b[0x58], 0xC004EC);
+        wr32(&b[0x68], 0xC00438);
+        wr32(&b[0x43A], 0xC0A518);
+    }
     /* replacement random table: permutation 0..255 (xorshift, fixed seed) */
     uint8_t *r = &b[0x4200];
     for (int i = 0; i < 256; i++) r[i] = (uint8_t)i;
@@ -1804,6 +1919,7 @@ static void hle_restart(void)
     read_calendar();
     cdda_mailbox_init();
     cd_ready();
+    cd_init_low_level();
     ng->z80_reset = false;
     sound_reset_z80();
     call_user(0);
@@ -1871,6 +1987,7 @@ void hle_boot(void)
     read_calendar();
     cdda_mailbox_init();
     cd_ready();
+    cd_init_low_level();
     ng->z80_reset = false;
     sound_reset_z80();
     m68k_pulse_reset();

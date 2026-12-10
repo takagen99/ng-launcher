@@ -536,6 +536,7 @@ void present_game_settings(const char *game_path, int *region, int dip[10], int 
 int  present_state_slot(void);
 void present_state_slot_step(int d);
 void present_state_done(int action, bool ok, const char *msg);
+void present_auto_load_state(void);
 const NglInputMap *present_input_map(void);
 int  present_frame_rate_mode(void);   /* 0 original, 1 60 Hz (AUTO resolved) */
 double present_refresh_hz(void);      /* refresh rate of the window's display, 0 = unknown */
@@ -545,6 +546,8 @@ int main(int argc, char **argv)
 {
     plat_init();
     SDL_SetMainReady();
+    bool restarting = getenv("NGL_GAME_RESTART") != NULL;
+    if (restarting) plat_unsetenv("NGL_GAME_RESTART");
     if (argc == 1 || (argc == 2 && !strcmp(argv[1], "--gui"))) return gui_main(argv[0]);
     if (argc == 2 && !strcmp(argv[1], "--version")) { printf("Neo Geo Launcher %s\n", NGL_VERSION); return 0; }
     bool fullscreen = false;
@@ -872,6 +875,7 @@ int main(int argc, char **argv)
         return 1;
     }
     if (present_open(disc, scale, fullscreen) != 0) return 1;   /* present.cpp: OpenGL, shaders, menu */
+    if (!restarting) present_auto_load_state();
 
     SDL_AudioSpec want = { 0 }, have;
     want.freq = sound_output_rate();
@@ -1063,6 +1067,7 @@ int main(int argc, char **argv)
     if (restart) {                                /* restart the game with the same arguments (new settings apply) */
         if (adev) SDL_CloseAudioDevice(adev);
         SDL_Quit();
+        plat_setenv("NGL_GAME_RESTART", "1");      /* restart from boot even when automatic state loading is enabled */
 #ifdef _WIN32
         /* no exec on Windows: start the new instance and wait for it, so the library still waits for this
            process and gets its exit status */

@@ -170,7 +170,11 @@ uint32_t video_color(uint16_t c);
 bool   disc_open(const char *cue_or_bin);
 long   disc_file_size(const char *name);
 long   disc_read_file(const char *name, uint8_t *dst, long max);
+bool   disc_read_sector(uint32_t lba, uint8_t *out);
+void   disc_root_info(uint32_t *lba, uint32_t *sectors);
 int    disc_track_count(void);
+uint32_t disc_track_lba(int track);            /* logical INDEX 01; track count + 1 is the lead-out */
+void   cd_dma_reset(void);
 bool   disc_track_info(int track, uint32_t *lba, uint32_t *frames);
 size_t disc_read_audio(uint32_t lba, uint32_t nframes, int16_t *out);
 uint32_t disc_id(void);

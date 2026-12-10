@@ -31,6 +31,7 @@ void     recomp_stats(void);
 void     recomp_enable_verify(void);
 void     recomp_add_cycles(int c);
 void     recomp_request_exit(void);
+void     ngl_code_write(uint32_t addr);
 void     recomp_set_reset_deficit(int c);
 uint32_t recomp_current_pc(void);
 int      recomp_overshoot(void);

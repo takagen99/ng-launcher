@@ -60,9 +60,11 @@ linker message if the build failed.
 | Add folder | Add folders with CD images (`.chd`, `.cue`), MAME or FBNeo cartridge sets (`.zip`), or `.neo` files. The browser starts beside the launcher EXE or AppImage. On Windows, use *Drives* to switch drives. Select an existing folder to remove it from the list. |
 | Default region | Japan, USA or Europe. This can affect language, text and censorship. |
 | Cartridge system / Free play (arcade) | See [Home and arcade mode](#home-mode-aes-and-arcade-mode-mvs). |
+| Auto-load last save state | Off by default. When on, starts each game from its newest usable save state. *Restart game* starts from the beginning. |
 | Window scale | Game window size, 1× to 8×. |
 | Picture width | The default [picture width](#display). |
 | Start fullscreen | Applies to the library and games. |
+| Fullscreen mode | Borderless (default) or Exclusive for the library and games. |
 | Controls | The default [keyboard and gamepad bindings](#controls). |
 | Text size | Small, Medium or Large. |
 | My presets folder | Add a RetroArch slang preset folder to the in-game preset browser. |
@@ -140,6 +142,7 @@ or closes the window if started directly from Steam or the command line. *Quit l
 | Aspect ratio | 4:3, Square pixels or Stretch. |
 | Filter | Sharp or Smooth when shaders are off. |
 | Fullscreen | Saves the fullscreen setting for the library and games. |
+| Fullscreen mode | Shared by the library and games. Exclusive uses the current display's desktop resolution and refresh rate. On Wayland or if exclusive mode fails, the launcher uses Borderless. F11 uses the selected mode. |
 | Frame rate | *Original (VRR)* runs at 59.60 Hz, or 59.19 Hz in arcade mode. *60 Hz (vsync)* prevents tearing and runs the game slightly faster. *Auto* uses the original rate on displays of 100 Hz and above, and 60 Hz otherwise. |
 | Text size | Small, Medium or Large for the library and in-game menus. |
 
@@ -217,7 +220,7 @@ override settings for that run.
 ### Examples
 
 ```text
-./NeoGeoLauncher-0.17-x86_64.AppImage ~/roms/neogeo/mslug.zip --fullscreen
+./NeoGeoLauncher-0.18-x86_64.AppImage ~/roms/neogeo/mslug.zip --fullscreen
 neogeo-launcher ~/roms/neogeo/kof98.zip --mvs --free-play 0
 neogeo-launcher.exe "D:\ROMs\Neo Geo CD\Metal Slug.chd" --region us
 ```

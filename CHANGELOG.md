@@ -4,6 +4,15 @@ The version is kept in `VERSION`, raised for every release and shown in the libr
 `neogeo-launcher --version`. Release tags are `v<version>`; the AppImage is named
 `NeoGeoLauncher-<version>-x86_64.AppImage`.
 
+## 0.18 – unreleased
+
+- Fixed a black screen when starting Samurai Shodown RPG (issue #41).
+- Fixed the Windows focus handoff when starting a game with a controller (issue #40).
+- Added an exclusive fullscreen option for the library and games (issue #42).
+- Added an option to load the latest save state when starting a game.
+- Fixed loading save states from an earlier launcher session on Windows.
+- Reduced idle GPU usage in the library (issue #42).
+
 ## 0.17 – 2026-12-09
 
 - Fixed a black screen when scaling with shaders off in a multisampled window (issue #11).

@@ -6,7 +6,7 @@
  *   Up/Down select   Left/Right change a value   A/Enter open, choose or change   B/Backspace/Esc back
  *   On rows without a value to change, Right opens a page and Left goes back.
  *   LB/RB, PageUp/PageDown jump a page   X/Tab, Y/F2, Start: page-specific (on_key)
- * Held directions repeat. Rows are rebuilt from the current state every frame, so values are always live. */
+ * Held directions repeat. Rows are rebuilt from the current state when drawn. */
 #pragma once
 #include "imgui.h"
 #include <SDL.h>
@@ -81,7 +81,8 @@ public:
     void capture(std::function<bool(const SDL_Event *)> f, Uint32 ms = 5000);
     bool capturing() const { return (bool)capture_; }
     int capture_seconds_left() const;
-    void draw(ImDrawList *dl, ImVec2 pos, ImVec2 size, const Style &style);
+    void draw(ImDrawList *dl, ImVec2 pos, ImVec2 size, const Style &style, Uint32 *redraw_in_ms = nullptr);
+    Uint32 revision() const { return revision_; }
     int selected() const { return pages.empty() ? -1 : pages.back().sel; }
 
 private:
@@ -93,6 +94,7 @@ private:
     Uint32 capture_until_ = 0;
     std::string note_;
     Uint32 note_until_ = 0, note_since_ = 0;
+    Uint32 revision_ = 0;
     /* marquee: when the page or the selected row last changed */
     size_t seen_depth_ = 0;
     int seen_sel_ = -2;

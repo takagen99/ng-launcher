@@ -18,6 +18,8 @@
  *   $E00000/$FF0000  (CD upload/controller) not present */
 #include "ngcd.h"
 #include "m68k.h"
+#include "recomp_rt.h"
+#include "savestate.h"
 #include <string.h>
 #include <stdlib.h>
 
@@ -87,10 +89,65 @@ static void upload_write8(uint32_t a, uint8_t v)
 }
 
 /* ---------- CD-Controller $FF0000 ------------------------------------ */
+static uint16_t cd_dma_regs[8];  /* source, destination, fill value, word count */
+static uint16_t cd_dma_mode;
+
+void cd_dma_reset(void)
+{
+    memset(cd_dma_regs, 0, sizeof cd_dma_regs);
+    cd_dma_mode = 0;
+}
+
+void cd_dma_state_tail(ngstate_t *s)
+{
+    if (!st_more(s)) { cd_dma_reset(); return; }
+    ST_IO(s, cd_dma_regs);
+    ST_IO(s, cd_dma_mode);
+}
+
+static void cd_dma_write_word(uint32_t addr, uint16_t value)
+{
+    addr &= 0xFFFFFE;
+    if (addr < sizeof ng->ram) {
+        if (rd16(ng->ram + addr) == value) return;
+        ngl_code_write(addr);
+        ngl_code_write(addr + 1);
+    }
+    /* DMA writes to the program RAM and the graphics/audio upload window. */
+    if (addr < sizeof ng->ram || (addr >= 0xE00000 && addr < 0xF00000))
+        bus_write16(addr, value);
+}
+
+static void cd_dma_start(void)
+{
+    uint32_t src = (uint32_t)cd_dma_regs[0] << 16 | cd_dma_regs[1];
+    uint32_t dst = (uint32_t)cd_dma_regs[2] << 16 | cd_dma_regs[3];
+    uint32_t count = (uint32_t)cd_dma_regs[6] << 16 | cd_dma_regs[7];
+    if (ng->trace) port_log("CD DMA %04x %06x -> %06x %x words\n", cd_dma_mode, src, dst, count);
+    if (count > 0x100000) return;
+    switch (cd_dma_mode) {
+    case 0xFE3D: case 0xFE6D:                         /* copy words */
+        for (uint32_t k = 0; k < count; k++, src += 2, dst += 2)
+            cd_dma_write_word(dst, bus_read16(src));
+        break;
+    case 0xE2DD:                                      /* two bytes to two low byte lanes */
+        for (uint32_t k = 0; k < count; k++, src += 2, dst += 4) {
+            cd_dma_write_word(dst, bus_read8(src));
+            cd_dma_write_word(dst + 2, bus_read8(src + 1));
+        }
+        break;
+    case 0xFFCD: case 0xFFDD:                         /* fill words */
+        for (uint32_t k = 0; k < count; k++, src += 2)
+            cd_dma_write_word(src, cd_dma_regs[4]);
+        break;
+    }
+}
+
 static void cdc_write8(uint32_t a, uint8_t v)
 {
     switch (a & 0x1FF) {
     case 0x000F: /* IRQ acknowledge (CD) */ break;
+    case 0x0061: if (v & 0x40) cd_dma_start(); break;
     case 0x0105: ng->upload_area = v; break;
     case 0x0111: ng->spr_disable = v != 0; break;
     case 0x0115: ng->fix_disable = v != 0; break;
@@ -258,9 +315,14 @@ void bus_write16(uint32_t a, uint16_t v)
         return;
     }
     if (a >= 0xFF0000) {
+        if (a >= 0xFF0064 && a <= 0xFF0072) {
+            cd_dma_regs[(a - 0xFF0064) / 2] = v;
+            return;
+        }
         switch (a & 0x1FE) {
         case 0x0002: ng->irq_mask = v; if (ng->trace) port_log("cdc w16 ff0002=%04x (frame %llu)\n", v, (unsigned long long)ng->frame); return;
         case 0x0004: ng->irq_cfg = v;  if (ng->trace) port_log("cdc w16 ff0004=%04x (frame %llu)\n", v, (unsigned long long)ng->frame); return;
+        case 0x007E: cd_dma_mode = v; return;
         }
         cdc_write8(a + 1, (uint8_t)v);
         return;

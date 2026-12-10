@@ -121,19 +121,32 @@ void Menu::pop()
     else if (on_close) on_close();
 }
 
-void Menu::say(const std::string &t, Uint32 ms) { note_ = t; note_since_ = SDL_GetTicks(); note_until_ = note_since_ + ms; }
+void Menu::say(const std::string &t, Uint32 ms)
+{
+    note_ = t;
+    note_since_ = SDL_GetTicks();
+    note_until_ = note_since_ + ms;
+    ++revision_;
+}
 
 /* text in a field of `chars` columns. Too long: cut with "...", or with scroll the whole text runs through the
    field after a pause (1.5 s), smoothly at 5 characters per second, rests 1.5 s at its end and starts over */
 static void field(ImDrawList *dl, float x, float y, float sz, ImU32 col, const std::string &t, int chars, float k,
-                  Uint32 since, bool scroll)
+                  Uint32 now, Uint32 since, bool scroll, Uint32 *redraw_in_ms)
 {
     if (chars <= 0) return;
     if ((int)t.size() <= chars || !scroll) { text(dl, x, y, sz, col, fit(t, chars), k); return; }
     const float cw = 8 * k, speed = 40 * k;            /* pixels per second */
     const Uint32 wait = 1500, rest = 1500;
     float over = ((float)t.size() - chars) * cw;
-    Uint32 run = (Uint32)(over / speed * 1000), e = (SDL_GetTicks() - since) % (wait + run + rest);
+    Uint32 run = (Uint32)(over / speed * 1000), e = (now - since) % (wait + run + rest);
+    if (redraw_in_ms) {
+        Uint32 next;
+        if (e < wait) next = wait - e;
+        else if (e < wait + run) next = 50 - (e - wait) % 50;   /* 20 Hz while scrolling */
+        else next = wait + run + rest - e;
+        *redraw_in_ms = std::min(*redraw_in_ms, next);
+    }
     if (e < wait) { text(dl, x, y, sz, col, fit(t, chars), k); return; }
     float off = e < wait + run ? (e - wait) * speed / 1000 : over;
     off = std::floor(off / k) * k;                     /* whole pixels of the 8x8 font */
@@ -145,6 +158,7 @@ static void field(ImDrawList *dl, float x, float y, float sz, ImU32 col, const s
 void Menu::input(int key)
 {
     if (pages.empty()) return;
+    ++revision_;
     size_t depth = pages.size();
     Page &pg = pages.back();
     std::vector<Row> rows = pg.build();
@@ -176,6 +190,7 @@ void Menu::capture(std::function<bool(const SDL_Event *)> f, Uint32 ms)
 {
     capture_ = std::move(f);
     capture_until_ = SDL_GetTicks() + ms;
+    ++revision_;
 }
 int Menu::capture_seconds_left() const
 {
@@ -189,7 +204,7 @@ bool Menu::key_event(const SDL_Event *e)
         bool key = e->type == SDL_KEYDOWN;
         if ((key && !e->key.repeat) || e->type == SDL_CONTROLLERBUTTONDOWN || e->type == SDL_CONTROLLERAXISMOTION) {
             auto f = capture_;
-            if (f(e)) { capture_ = nullptr; ignore_held(); }
+            if (f(e)) { capture_ = nullptr; ignore_held(); ++revision_; }
         }
         return key;
     }
@@ -272,7 +287,7 @@ float pixel_scale(int text_size, ImVec2 ref)
     return std::max(1.0f, std::floor(std::min(ref.y / h0, ref.x / w0)));
 }
 
-void Menu::draw(ImDrawList *dl, ImVec2 pos, ImVec2 size, const Style &st)
+void Menu::draw(ImDrawList *dl, ImVec2 pos, ImVec2 size, const Style &st, Uint32 *redraw_in_ms)
 {
     if (pages.empty()) return;
     Page &pg = pages.back();
@@ -282,6 +297,12 @@ void Menu::draw(ImDrawList *dl, ImVec2 pos, ImVec2 size, const Style &st)
     ImVec2 ref(st.scale_ref.x > 0 ? st.scale_ref.x : W, st.scale_ref.y > 0 ? st.scale_ref.y : H);
     float k = pixel_scale(st.text_size, ref);
     float sz = 8 * k, lh = 14 * k, cw = 8 * k;
+    Uint32 now = SDL_GetTicks();
+    auto draw_field = [&](float x, float ty, ImU32 color, const std::string &value, int chars, Uint32 since, bool scroll) {
+        field(dl, x, ty, sz, color, value, chars, k, now, since, scroll, redraw_in_ms);
+    };
+    if (redraw_in_ms && capture_ && !SDL_TICKS_PASSED(now, capture_until_))
+        *redraw_in_ms = std::min(*redraw_in_ms, (capture_until_ - now - 1) % 1000 + 1);
     int cols = std::min(st.max_cols, (int)((W - 16 * k) / cw));
     float bw = cols * cw, x0 = pos.x + std::floor((W - bw) / 2), y = pos.y + 12 * k;
     if (st.background_alpha > 0) {
@@ -290,13 +311,13 @@ void Menu::draw(ImDrawList *dl, ImVec2 pos, ImVec2 size, const Style &st)
     }
     text(dl, x0, y, sz, COL_RED, "NEO-GEO", k);
     if (pages.size() != seen_depth_ || pg.sel != seen_sel_ || pg.title != seen_title_) {
-        seen_depth_ = pages.size(); seen_sel_ = pg.sel; seen_title_ = pg.title; sel_since_ = SDL_GetTicks();
+        seen_depth_ = pages.size(); seen_sel_ = pg.sel; seen_title_ = pg.title; sel_since_ = now;
     }
-    field(dl, x0 + 8 * cw, y, sz, COL_WHITE, upper(st.heading), cols - 8, k, 0, true);
+    draw_field(x0 + 8 * cw, y, COL_WHITE, upper(st.heading), cols - 8, 0, true);
     y += lh;
     std::string sub = pg.subtitle ? pg.subtitle() : "";
     int sub_chars = std::min((int)sub.size(), cols / 2);
-    field(dl, x0, y, sz, COL_YELLOW, pg.title, cols - sub_chars - 1, k, sel_since_, true);
+    draw_field(x0, y, COL_YELLOW, pg.title, cols - sub_chars - 1, sel_since_, true);
     if (!sub.empty()) text(dl, x0 + bw - sub_chars * cw, y, sz, COL_CYAN, fit(sub, sub_chars), k);
     y += 10 * k;
     dl->AddRectFilled(ImVec2(x0, y), ImVec2(x0 + bw, y + 2 * k), COL_RED);
@@ -335,7 +356,7 @@ void Menu::draw(ImDrawList *dl, ImVec2 pos, ImVec2 size, const Style &st)
         else if (r.kind == ROW_PAGE && r.change) val_chars = std::min((int)val.size(), vmax) + 6;
         else if (r.kind == ROW_PAGE) val_chars = (val.empty() ? 0 : std::min((int)val.size(), vmax) + 1) + 2;
         else if (!val.empty()) val_chars = std::min((int)val.size(), vmax) + 1;
-        field(dl, x0 + 2 * cw, ry, sz, lc, r.label, cols - 2 - val_chars - 1, k, sel_since_, sel);
+        draw_field(x0 + 2 * cw, ry, lc, r.label, cols - 2 - val_chars - 1, sel_since_, sel);
         int vw = std::min((int)val.size(), vmax);
         float right = x0 + bw;
         ImU32 vc = r.value_col ? r.value_col : COL_CYAN;
@@ -343,23 +364,22 @@ void Menu::draw(ImDrawList *dl, ImVec2 pos, ImVec2 size, const Style &st)
             float vx = right - (vw + 2) * cw, ay = ry + 3.5f * k;
             ImU32 ac = sel ? COL_YELLOW : COL_GREY;
             dl->AddTriangleFilled(ImVec2(vx - cw + 4 * k, ay - 3.5f * k), ImVec2(vx - cw + 4 * k, ay + 3.5f * k), ImVec2(vx - cw, ay), ac);
-            field(dl, vx, ry, sz, sel ? COL_WHITE : vc, val, vw, k, sel_since_, sel);
+            draw_field(vx, ry, sel ? COL_WHITE : vc, val, vw, sel_since_, sel);
             float ex = right - cw;
             dl->AddTriangleFilled(ImVec2(ex + 2 * k, ay - 3.5f * k), ImVec2(ex + 2 * k, ay + 3.5f * k), ImVec2(ex + 6 * k, ay), ac);
         } else if (r.kind == ROW_PAGE && r.change) {      /* value with arrows (Left/Right), then ">" */
             float vx = right - (vw + 4) * cw, ay = ry + 3.5f * k;
             ImU32 ac = sel ? COL_YELLOW : COL_GREY;
             dl->AddTriangleFilled(ImVec2(vx - cw + 4 * k, ay - 3.5f * k), ImVec2(vx - cw + 4 * k, ay + 3.5f * k), ImVec2(vx - cw, ay), ac);
-            field(dl, vx, ry, sz, sel && !r.value_col ? COL_WHITE : vc, val, vw, k, sel_since_, sel);
+            draw_field(vx, ry, sel && !r.value_col ? COL_WHITE : vc, val, vw, sel_since_, sel);
             float ex = right - 3 * cw;
             dl->AddTriangleFilled(ImVec2(ex + 2 * k, ay - 3.5f * k), ImVec2(ex + 2 * k, ay + 3.5f * k), ImVec2(ex + 6 * k, ay), ac);
             text(dl, right - cw, ry, sz, lc, ">", k);
         } else if (r.kind == ROW_PAGE) {
-            if (!val.empty()) field(dl, right - (vw + 2) * cw, ry, sz, vc, val, vw, k, sel_since_, sel);
+            if (!val.empty()) draw_field(right - (vw + 2) * cw, ry, vc, val, vw, sel_since_, sel);
             text(dl, right - cw, ry, sz, lc, ">", k);
         } else if (!val.empty()) {
-            field(dl, right - vw * cw, ry, sz, r.value_col ? r.value_col : r.kind == ROW_INFO ? COL_WHITE : vc, val, vw, k,
-                  sel_since_, sel);
+            draw_field(right - vw * cw, ry, r.value_col ? r.value_col : r.kind == ROW_INFO ? COL_WHITE : vc, val, vw, sel_since_, sel);
         }
     }
     if (pg.top + visible < n) {
@@ -370,9 +390,12 @@ void Menu::draw(ImDrawList *dl, ImVec2 pos, ImVec2 size, const Style &st)
     dl->AddRectFilled(ImVec2(x0, by - 6 * k), ImVec2(x0 + bw, by - 5 * k), COL_DARKRED);
     std::string inf;
     Uint32 inf_since = sel_since_;
-    if (!note_.empty() && SDL_GetTicks() < note_until_) { inf = upper(note_); inf_since = note_since_; }
-    else if (pg.sel >= 0 && pg.sel < n) inf = upper(rows[(size_t)pg.sel].desc);
-    if (!inf.empty()) field(dl, x0, by, sz, COL_GREY, inf, cols, k, inf_since, true);
+    if (!note_.empty() && !SDL_TICKS_PASSED(now, note_until_)) {
+        inf = upper(note_);
+        inf_since = note_since_;
+        if (redraw_in_ms) *redraw_in_ms = std::min(*redraw_in_ms, note_until_ - now);
+    } else if (pg.sel >= 0 && pg.sel < n) inf = upper(rows[(size_t)pg.sel].desc);
+    if (!inf.empty()) draw_field(x0, by, COL_GREY, inf, cols, inf_since, true);
     by += 12 * k;
     if (!st.status.empty()) { text(dl, x0, by, sz, COL_CYAN, fit(upper(st.status), cols), k); by += 12 * k; }
     std::string help = !pg.help.empty() ? pg.help : (int)st.help.size() <= cols ? st.help : "A:OK B:BACK <>:CHANGE";

@@ -35,6 +35,7 @@ void sound_state(ngstate_t *s);
 void sound_state_tail(ngstate_t *s);
 void hle_state(ngstate_t *s);
 void hle_state_tail(ngstate_t *s);
+void cd_dma_state_tail(ngstate_t *s);
 void cart_prot_state(ngstate_t *s);
 void main_state(ngstate_t *s);
 
@@ -43,6 +44,7 @@ void state_init(uint32_t *framebuf, size_t framebuf_bytes, uint32_t game_id);
 const char *state_slot_path(int slot);    /* slot 1..STATE_SLOTS */
 bool state_save(const char *path);
 bool state_load(const char *path);
+int state_load_latest(void);             /* slot number, 0 if no matching slot, -1 if loading failed */
 bool state_info(const char *path, time_t *when);   /* false: empty slot or unusable file */
 const char *state_error(void);            /* reason of the last failure */
 
