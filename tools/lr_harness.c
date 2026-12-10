@@ -139,8 +139,9 @@ static void video(const void *fb, unsigned w, unsigned h, size_t pitch)
         char p[512]; snprintf(p, sizeof p, "%s%06d.ppm", every_prefix, cur_frame); write_ppm(p);
     }
 }
-static void audio(int16_t l, int16_t r) { (void)l; (void)r; }
-static size_t audio_batch(const int16_t *d, size_t n) { (void)d; return n; }
+static FILE *wavf;   /* --raw file: interleaved s16 stereo at the core's rate */
+static void audio(int16_t l, int16_t r) { if (wavf) { int16_t b[2] = { l, r }; fwrite(b, 2, 2, wavf); } }
+static size_t audio_batch(const int16_t *d, size_t n) { if (wavf) fwrite(d, 4, n, wavf); return n; }
 static void poll(void) {}
 static int16_t state(unsigned port, unsigned dev, unsigned idx, unsigned id)
 {
@@ -182,6 +183,7 @@ int main(int argc, char **argv)
     int frames = 600;
     for (int i = 3; i < argc; i++) {
         if (!strcmp(argv[i], "--sys") && i + 1 < argc) sysdir = argv[++i];
+        else if (!strcmp(argv[i], "--raw") && i + 1 < argc) wavf = fopen(argv[++i], "wb");
         else if (!strcmp(argv[i], "--frames") && i + 1 < argc) frames = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--press") && i + 1 < argc) parse_press(argv[++i]);
         else if (!strcmp(argv[i], "--shot") && i + 1 < argc && nshots < 64) {

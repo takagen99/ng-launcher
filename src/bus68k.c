@@ -18,6 +18,8 @@
  *   $E00000/$FF0000  (CD upload/controller) not present */
 #include "ngcd.h"
 #include "m68k.h"
+#include "recomp_rt.h"
+#include "savestate.h"
 #include <string.h>
 #include <stdlib.h>
 
@@ -45,7 +47,14 @@ int ngl_irq_vector(int level)
     default: return 24 + level;
     }
 }
-int ngl_int_ack(int level) { return ngl_irq_vector(level); }
+int ngl_irq_boundary_pos(void);
+int ngl_irq_wait_cycles(int pos);
+void ngl_musashi_use_cycles(int c);
+int ngl_int_ack(int level)
+{
+    ngl_musashi_use_cycles(ngl_irq_wait_cycles(ngl_irq_boundary_pos()));   /* E clock sync (main.c) */
+    return ngl_irq_vector(level);
+}
 
 void m68k_update_irq(void)
 {
@@ -80,10 +89,65 @@ static void upload_write8(uint32_t a, uint8_t v)
 }
 
 /* ---------- CD-Controller $FF0000 ------------------------------------ */
+static uint16_t cd_dma_regs[8];  /* source, destination, fill value, word count */
+static uint16_t cd_dma_mode;
+
+void cd_dma_reset(void)
+{
+    memset(cd_dma_regs, 0, sizeof cd_dma_regs);
+    cd_dma_mode = 0;
+}
+
+void cd_dma_state_tail(ngstate_t *s)
+{
+    if (!st_more(s)) { cd_dma_reset(); return; }
+    ST_IO(s, cd_dma_regs);
+    ST_IO(s, cd_dma_mode);
+}
+
+static void cd_dma_write_word(uint32_t addr, uint16_t value)
+{
+    addr &= 0xFFFFFE;
+    if (addr < sizeof ng->ram) {
+        if (rd16(ng->ram + addr) == value) return;
+        ngl_code_write(addr);
+        ngl_code_write(addr + 1);
+    }
+    /* DMA writes to the program RAM and the graphics/audio upload window. */
+    if (addr < sizeof ng->ram || (addr >= 0xE00000 && addr < 0xF00000))
+        bus_write16(addr, value);
+}
+
+static void cd_dma_start(void)
+{
+    uint32_t src = (uint32_t)cd_dma_regs[0] << 16 | cd_dma_regs[1];
+    uint32_t dst = (uint32_t)cd_dma_regs[2] << 16 | cd_dma_regs[3];
+    uint32_t count = (uint32_t)cd_dma_regs[6] << 16 | cd_dma_regs[7];
+    if (ng->trace) port_log("CD DMA %04x %06x -> %06x %x words\n", cd_dma_mode, src, dst, count);
+    if (count > 0x100000) return;
+    switch (cd_dma_mode) {
+    case 0xFE3D: case 0xFE6D:                         /* copy words */
+        for (uint32_t k = 0; k < count; k++, src += 2, dst += 2)
+            cd_dma_write_word(dst, bus_read16(src));
+        break;
+    case 0xE2DD:                                      /* two bytes to two low byte lanes */
+        for (uint32_t k = 0; k < count; k++, src += 2, dst += 4) {
+            cd_dma_write_word(dst, bus_read8(src));
+            cd_dma_write_word(dst + 2, bus_read8(src + 1));
+        }
+        break;
+    case 0xFFCD: case 0xFFDD:                         /* fill words */
+        for (uint32_t k = 0; k < count; k++, src += 2)
+            cd_dma_write_word(src, cd_dma_regs[4]);
+        break;
+    }
+}
+
 static void cdc_write8(uint32_t a, uint8_t v)
 {
     switch (a & 0x1FF) {
     case 0x000F: /* IRQ acknowledge (CD) */ break;
+    case 0x0061: if (v & 0x40) cd_dma_start(); break;
     case 0x0105: ng->upload_area = v; break;
     case 0x0111: ng->spr_disable = v != 0; break;
     case 0x0115: ng->fix_disable = v != 0; break;
@@ -113,6 +177,19 @@ static inline void cart_bank_write(uint32_t a, uint8_t v)
     if (a >= 0x2FFFF0) cart_set_bank(v & 7);
 }
 
+/* The NEO-FTC1B multiplexes the two pairs of controls. Output 3 pulls down
+   A or B on both inputs so the MVS BIOS can detect the splitter. */
+uint8_t ngl_ftc1b_ctrlsel;
+
+static uint8_t controller_read(uint8_t primary, uint8_t secondary)
+{
+    if (!ngl_ftc1b) return (uint8_t)~primary;
+    bool second_pair = (ngl_ftc1b_ctrlsel & 1) != 0;
+    uint8_t buttons = second_pair ? secondary : primary;
+    if (ngl_ftc1b_ctrlsel & 4) buttons |= second_pair ? IN_B : IN_A;
+    return (uint8_t)~buttons;
+}
+
 /* ---------- byte accesses ---------------------------------------------- */
 uint8_t bus_read8(uint32_t a)
 {
@@ -124,13 +201,19 @@ uint8_t bus_read8(uint32_t a)
     if (a < 0x200000) { WATCH("r8", a, ng->ram[a]); return ng->ram[a]; }
     switch (a >> 16) {
     case 0x30:   /* REG_P1CNT; REG_DIPSW (active low): arcade mode only DIP 7 free play, $300081 test button off */
-        if (!(a & 1)) return (uint8_t)~ng->in_p1;
-        return ngl_mvs && (a & 0xFF) == 0x01 && ngl_free_play ? 0xBF : 0xFF;
+        if (!(a & 1)) return controller_read(ng->in_p1, ngl_in_p3);
+        if (!ngl_mvs || (a & 0xFF) != 0x01) return 0xFF;
+        return (uint8_t)(0xFF & ~(ngl_free_play ? 0x40 : 0) & ~(ngl_ftc1b ? 0x02 : 0));
     case 0x32:   /* REG_STATUS_A: coin slots 1/2 (active low, arcade mode), service, RTC bits 0 */
         return (a & 1) ? (uint8_t)(ngl_mvs ? 0x3F & ~(ngl_in_coin & 3) : 0x3F) : ng->sound_reply;
-    case 0x34: return (a & 1) ? 0xFF : (uint8_t)~ng->in_p2;
+    case 0x34: return (a & 1) ? 0xFF : controller_read(ng->in_p2, ngl_in_p4);
     case 0x38: /* bit 7 0 home system / 1 MVS, bit 4/5=0 card inserted, bit 6 write protection off */
-        return (a & 1) ? 0xFF : (uint8_t)((ngl_mvs ? 0x80 : 0) | (ng->save_dir[0] ? 0x40 : 0x70) | (~ng->in_status & 0x0F));
+        if (a & 1) return 0xFF;
+        {
+            uint8_t start = ng->in_status;
+            if (ngl_ftc1b) start = (ngl_ftc1b_ctrlsel & 1 ? start >> 4 : start) & 0x05;
+            return (uint8_t)((ngl_mvs ? 0x80 : 0) | (ng->save_dir[0] ? 0x40 : 0x70) | (~start & 0x0F));
+        }
     case 0x3C: { uint16_t w = video_lspc_read(a & ~1); return (a & 1) ? (uint8_t)w : w >> 8; }
     }
     if (a >= 0x400000 && a < 0x800000) {
@@ -158,8 +241,10 @@ void bus_write8(uint32_t a, uint8_t v)
     if (a < 0x200000) { WATCH("w8", a, v); ng->ram[a] = v; return; }
     switch (a >> 16) {
     case 0x30: if ((a & 0xFF) == 0x01) hle_watchdog_kick(); return; /* $300001: watchdog */
-    case 0x32: if (!(a & 1)) sound_write_cmd(v); return;
-    case 0x38: return;
+    case 0x32: if (!(a & 1)) sound_write_cmd_at(v, ngl_line_pos()); return;
+    case 0x38:
+        if (ngl_ftc1b && (a & 0xFF) == 1) ngl_ftc1b_ctrlsel = v & 0x3F;
+        return;
     case 0x3A:
         switch (a & 0x1F) {
         case 0x01: ng->shadow = false; break;
@@ -168,11 +253,14 @@ void bus_write8(uint32_t a, uint8_t v)
         case 0x1F: ng->pal_bank = 0; break;
         case 0x0D: ngl_sram_locked = true; break;    /* MVS backup RAM write protection */
         case 0x1D: ngl_sram_locked = false; break;
+        case 0x0B: if (ng->sys == SYS_AES) ngl_fix_board = true; break;    /* REG_BRDFIX */
+        case 0x1B: ngl_fix_board = false; break;                           /* REG_CRTFIX */
         }
         return;
     case 0x3C: video_lspc_write(a & ~1, (uint16_t)(v << 8 | v)); return;
     }
     if (a >= 0x400000 && a < 0x800000) {
+        video_pal_log(ng->pal_bank, (int)((a >> 1) & 0xFFF));
         uint16_t *p = &ng->pal[ng->pal_bank][(a >> 1) & 0xFFF];
         *p = (a & 1) ? (uint16_t)((*p & 0xFF00) | v) : (uint16_t)((*p & 0xFF) | v << 8);
         return;
@@ -201,8 +289,9 @@ uint16_t bus_read16(uint32_t a)
     if (a >= 0x400000 && a < 0x800000) return ng->pal[ng->pal_bank][(a >> 1) & 0xFFF];
     if ((a >> 16) == 0x3C) return video_lspc_read(a);
     if (ngl_mvs && a >= 0xD00000 && a < 0xE00000) return rd16(&ngl_sram[a & 0xFFFF]);
-    /* STUDIO: the BIOS data tables before the cartridge's "no BIOS" answer, as in bus_read8: games read the
-       |sine| table at $C04000 with word reads (KOF98's China stage swell was a square wave without it) */
+    /* BIOS data tables before the cartridge's "nothing here": games read them as words too (Prehistoric Isle 2:
+       the sine table at $C04000 for the player's movement - with $FFFF it drifted down and off the screen;
+       KOF98's China stage swell was a square wave without it) */
     if (a >= 0xC00000 && a < 0xC80000) return ng->have_bios ? rd16(&ng->bios[a & 0x7FFFF]) : 0;
     if (ng->sys == SYS_AES && a >= 0xC00000) return 0xFFFF;
     if (a >= 0xE00000 && a < 0xF00000 && ng->upload_area == 0)
@@ -220,21 +309,26 @@ void bus_write16(uint32_t a, uint16_t v)
     }
     if (a < 0x200000) { WATCH("w16", a, v); wr16(&ng->ram[a], v); return; }
     if (ngl_mvs && a >= 0xD00000 && a < 0xE00000) { if (!ngl_sram_locked) wr16(&ngl_sram[a & 0xFFFF], v); return; }
-    if (a >= 0x400000 && a < 0x800000) { ng->pal[ng->pal_bank][(a >> 1) & 0xFFF] = v; return; }
+    if (a >= 0x400000 && a < 0x800000) { video_pal_log(ng->pal_bank, (int)((a >> 1) & 0xFFF)); ng->pal[ng->pal_bank][(a >> 1) & 0xFFF] = v; return; }
     if ((a >> 16) == 0x3C) { video_lspc_write(a, v); return; }
     if (a >= 0xE00000 && a < 0xF00000 && ng->upload_area == 0) {
         wr16(&ng->spr[(ng->spr_bank & 3) * 0x100000 + (a & 0xFFFFF)], v);
         return;
     }
     if (a >= 0xFF0000) {
+        if (a >= 0xFF0064 && a <= 0xFF0072) {
+            cd_dma_regs[(a - 0xFF0064) / 2] = v;
+            return;
+        }
         switch (a & 0x1FE) {
         case 0x0002: ng->irq_mask = v; if (ng->trace) port_log("cdc w16 ff0002=%04x (frame %llu)\n", v, (unsigned long long)ng->frame); return;
         case 0x0004: ng->irq_cfg = v;  if (ng->trace) port_log("cdc w16 ff0004=%04x (frame %llu)\n", v, (unsigned long long)ng->frame); return;
+        case 0x007E: cd_dma_mode = v; return;
         }
         cdc_write8(a + 1, (uint8_t)v);
         return;
     }
-    if ((a >> 16) == 0x32) { sound_write_cmd(v >> 8); return; }
+    if ((a >> 16) == 0x32) { sound_write_cmd_at(v >> 8, ngl_line_pos()); return; }
     bus_write8(a, v >> 8);
     bus_write8(a + 1, (uint8_t)v);
 }

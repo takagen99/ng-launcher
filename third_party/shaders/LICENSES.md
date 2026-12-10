@@ -21,6 +21,8 @@ not linked into it. Each file keeps its original copyright and licence notice.
 | `presets/*royale*.slangp`, `presets/crt-royale-fast/**` (incl. `4k/`) | libretro/slang-shaders contributors | presets of the shaders below, part of libretro/slang-shaders |
 | `crt/shaders/crt-royale/**` (`src/`, `src-fast/`, mask textures) | TroggleMonkey; crt-royale-fast adaptation by the libretro/slang-shaders contributors | GPL-2.0-or-later, see each file's header |
 | `blurs/shaders/royale/`, `include/{blur-functions,gamma-management,quad-pixel-communication,special-functions}.h` | TroggleMonkey | MIT (notice in each file) |
+| `presets/crt-royale-fake-bloom.slangp` (from `crt/`, paths adjusted) | libretro/slang-shaders contributors | preset of the crt-royale shaders above |
+| `crt/crt-aperture.slangp`, `crt/shaders/crt-aperture.slang` | EasyMode | GPL (as stated in the file's header) |
 | `misc/shaders/grade.slang` | Dogway (Jose Linares) | GPL-2.0-or-later |
 | `edge-smoothing/scalefx/` | Sp00kyFox | MIT (notice in each file) |
 | `interpolation/shaders/b-spline-4-taps.slang` | MJP (TheRealMJP) | MIT |

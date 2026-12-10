@@ -19,6 +19,24 @@ uint8_t ngl_in_coin;
 uint8_t ngl_sram[0x10000];
 bool ngl_sram_locked;
 char ngl_game_name[128];
+/* 0.16+: line timing and four-player globals of main.c. KOF Studio runs whole lines with the interpreter
+   (studio_frame), so positions are the carry plus Musashi's position in the running slice, and a mid-line
+   event break is not needed. */
+int ngl_seg_break;
+int ngl_cyc_line = M68K_CYC_PER_LINE;
+bool ngl_ftc1b;
+uint8_t ngl_in_p3, ngl_in_p4;
+int ngl_musashi_boundary_pos(void);
+int ngl_irq_wait_cycles(int pos)   /* as main.c: VPA autovector waits for the E clock on cartridge systems */
+{
+    if (ng->sys != SYS_AES) return 0;
+    int64_t b = ((int64_t)ng->frame * LINES_PER_FRAME + ng->vpos) * ngl_cyc_line + pos;
+    int w = (int)((5 - b) % 10);
+    return w < 0 ? w + 10 : w;
+}
+int ngl_irq_boundary_pos(void) { return ngl_int_carry + ngl_musashi_boundary_pos(); }
+int ngl_line_pos(void) { return ngl_pos_of(ngl_int_carry + ngl_musashi_insn_pos()); }
+void ngl_seg_request_break(void) {}
 
 static uint32_t framebuf[MAX_SCREEN_W * SCREEN_H];
 static int s_width = SCREEN_W;
@@ -83,7 +101,7 @@ bool studio_open(const char *zip)
     free(ng->prom); if (ng->vromb != ng->vroma) free(ng->vromb); free(ng->crom); free(ng->vroma); free(ng->m1);
     ng->prom = ng->crom = ng->vroma = ng->vromb = ng->m1 = NULL;
     snd_invalidate();
-    if (!cart_load(zip)) { snprintf(s_err, sizeof s_err, "could not load the cartridge set %s", zip); return false; }
+    if (!cart_load(zip, -1)) {   /* (-1: board picked from the set, 0.16+) */ snprintf(s_err, sizeof s_err, "could not load the cartridge set %s", zip); return false; }
     extern int ngl_cart; ngl_cart = 1;
     {
         size_t dl = strlen(zip);
@@ -127,6 +145,7 @@ void studio_frame(uint8_t p1, uint8_t p2, uint8_t status)
     ng->in_p1 = p1; ng->in_p2 = p2; ng->in_status = status; ngl_in_coin = 0;
     for (int line = 0; line < LINES_PER_FRAME; line++) {
         ng->vpos = line;
+        video_line_begin();      /* the LSPC pipeline (0.16+): VRAM/palette write log of this line */
         if (line == VBLANK_LINE) {
             ng->irq_pending |= 1 << IRQ_VBLANK;
             if (ng->lspc_mode & 0x40) ng->timer_count = ng->timer_reload + 1;
@@ -146,8 +165,7 @@ void studio_frame(uint8_t p1, uint8_t p2, uint8_t status)
         }
         hle_watchdog_line();
         sound_run_line();
-        if (line >= FIRST_VIS_LINE && line < FIRST_VIS_LINE + SCREEN_H)
-            video_render_line(line, &framebuf[(line - FIRST_VIS_LINE) * ngl_screen_w]);
+        video_line_end(line, framebuf);   /* output this line, render the next, parse the one after */
     }
     video_end_frame();
     hle_frame();

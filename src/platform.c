@@ -82,6 +82,21 @@ long long plat_mem_total(void)
     return GlobalMemoryStatusEx(&m) ? (long long)m.ullTotalPhys : 0;
 }
 
+FILE *plat_fopen(const char *path, const char *mode)
+{
+    wchar_t *w = wide(path), *m = wide(mode);
+    FILE *f = w && m ? _wfopen(w, m) : NULL;
+    free(w); free(m);
+    return f;
+}
+
+uint64_t plat_file_write_time(FILE *file)
+{
+    FILETIME modified;
+    if (!GetFileTime((HANDLE)_get_osfhandle(_fileno(file)), NULL, NULL, &modified)) return 0;
+    return (uint64_t)modified.dwHighDateTime << 32 | modified.dwLowDateTime;
+}
+
 int plat_setenv(const char *name, const char *value) { return _putenv_s(name, value) == 0 ? 0 : -1; }
 int plat_unsetenv(const char *name) { return _putenv_s(name, "") == 0 ? 0 : -1; }
 void plat_sleep_us(long us) { Sleep((DWORD)((us + 999) / 1000)); }
@@ -166,8 +181,36 @@ const char *plat_strcasestr(const char *hay, const char *needle)
     return n ? NULL : hay;
 }
 
-struct plat_proc { HANDLE proc, job; };
+struct plat_proc { HANDLE proc, job; DWORD pid; };
 static char s_spawn_err[96];
+
+static DWORD foreground_pid(void)
+{
+    DWORD pid = 0;
+    GetWindowThreadProcessId(GetForegroundWindow(), &pid);
+    return pid;
+}
+
+static BOOL CALLBACK activate_game_window(HWND window, LPARAM param)
+{
+    const plat_proc *game = (const plat_proc *)param;
+    DWORD pid = 0;
+    GetWindowThreadProcessId(window, &pid);
+    if (pid != game->pid || !IsWindowVisible(window) || GetWindow(window, GW_OWNER) ||
+        (GetWindowLongPtrW(window, GWL_EXSTYLE) & WS_EX_NOACTIVATE)) return TRUE;
+    if (foreground_pid() == GetCurrentProcessId()) SetForegroundWindow(window);
+    return FALSE;
+}
+
+bool plat_game_has_foreground(plat_proc *p)
+{
+    DWORD pid = foreground_pid();
+    if (pid == p->pid) return true;
+    if (pid != GetCurrentProcessId()) return false;
+    EnumWindows(activate_game_window, (LPARAM)p);
+    return foreground_pid() == p->pid;
+}
+
 bool plat_pid_alive(long pid)
 {
     HANDLE h = OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, (DWORD)pid);
@@ -245,9 +288,12 @@ static plat_proc *spawn(const char *const *argv, HANDLE out, int flags)
     if (!ok) return NULL;
     plat_proc *p = calloc(1, sizeof *p);
     p->proc = pi.hProcess;
+    p->pid = pi.dwProcessId;
     /* a job object holds the process and everything it starts, so plat_stop ends the whole tree */
     p->job = CreateJobObjectW(NULL, NULL);
     if (p->job) AssignProcessToJobObject(p->job, pi.hProcess);
+    if ((flags & PLAT_GAME_WINDOW) && foreground_pid() == GetCurrentProcessId())
+        AllowSetForegroundWindow(p->pid);
     ResumeThread(pi.hThread);
     CloseHandle(pi.hThread);
     return p;
@@ -330,15 +376,25 @@ char *plat_capture(const char *const *argv)
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
+#ifdef __APPLE__
+#include <mach-o/dyld.h>
+#endif
 
 static char s_exe[4096], s_dir[4096];
 
 static void exe_paths(void)
 {
     if (s_exe[0]) return;
+#ifdef __APPLE__
+    /* NGL macOS: no /proc; _NSGetExecutablePath may return a symlinked or relative path */
+    uint32_t size = sizeof s_exe;
+    if (_NSGetExecutablePath(s_exe, &size) != 0) { strcpy(s_exe, "neogeo-launcher"); strcpy(s_dir, "."); return; }
+    { char rp[4096]; if (realpath(s_exe, rp)) snprintf(s_exe, sizeof s_exe, "%s", rp); }
+#else
     ssize_t n = readlink("/proc/self/exe", s_exe, sizeof s_exe - 1);
     if (n <= 0) { strcpy(s_exe, "neogeo-launcher"); strcpy(s_dir, "."); return; }
     s_exe[n] = 0;
+#endif
     snprintf(s_dir, sizeof s_dir, "%s", s_exe);
     char *s = strrchr(s_dir, '/');
     if (s && s != s_dir) *s = 0; else strcpy(s_dir, "/");
@@ -361,6 +417,19 @@ long long plat_mem_total(void)
     long pages = sysconf(_SC_PHYS_PAGES), size = sysconf(_SC_PAGESIZE);
     return pages > 0 && size > 0 ? (long long)pages * size : 0;
 }
+FILE *plat_fopen(const char *path, const char *mode) { return fopen(path, mode); }
+
+uint64_t plat_file_write_time(FILE *file)
+{
+    struct stat info;
+    if (fstat(fileno(file), &info) != 0) return 0;
+#ifdef __APPLE__
+    return (uint64_t)info.st_mtimespec.tv_sec * 1000000000 + info.st_mtimespec.tv_nsec;
+#else
+    return (uint64_t)info.st_mtim.tv_sec * 1000000000 + info.st_mtim.tv_nsec;
+#endif
+}
+
 int plat_setenv(const char *name, const char *value) { return setenv(name, value, 1); }
 int plat_unsetenv(const char *name) { return unsetenv(name); }
 void plat_drives(char out[32]) { out[0] = 0; }

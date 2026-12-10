@@ -2354,6 +2354,8 @@ M68KMAKE_OP(bchg, 32, r, d)
 	uint* r_dst = &DY;
 	uint mask = 1 << (DX & 0x1f);
 
+	if(CPU_TYPE_IS_010_LESS(CPU_TYPE) && (DX & 0x1f) < 16) USE_CYCLES(-2);	/* NGL: 68000 timing (fx68k) */
+
 	FLAG_Z = *r_dst & mask;
 	*r_dst ^= mask;
 }
@@ -2373,7 +2375,10 @@ M68KMAKE_OP(bchg, 8, r, .)
 M68KMAKE_OP(bchg, 32, s, d)
 {
 	uint* r_dst = &DY;
-	uint mask = 1 << (OPER_I_8() & 0x1f);
+	uint bit = OPER_I_8() & 0x1f;
+	uint mask = 1 << bit;
+
+	if(CPU_TYPE_IS_010_LESS(CPU_TYPE) && bit < 16) USE_CYCLES(-2);	/* NGL: 68000 timing (fx68k) */
 
 	FLAG_Z = *r_dst & mask;
 	*r_dst ^= mask;
@@ -2396,6 +2401,8 @@ M68KMAKE_OP(bclr, 32, r, d)
 	uint* r_dst = &DY;
 	uint mask = 1 << (DX & 0x1f);
 
+	if(CPU_TYPE_IS_010_LESS(CPU_TYPE) && (DX & 0x1f) < 16) USE_CYCLES(-2);	/* NGL: 68000 timing (fx68k) */
+
 	FLAG_Z = *r_dst & mask;
 	*r_dst &= ~mask;
 }
@@ -2415,7 +2422,10 @@ M68KMAKE_OP(bclr, 8, r, .)
 M68KMAKE_OP(bclr, 32, s, d)
 {
 	uint* r_dst = &DY;
-	uint mask = 1 << (OPER_I_8() & 0x1f);
+	uint bit = OPER_I_8() & 0x1f;
+	uint mask = 1 << bit;
+
+	if(CPU_TYPE_IS_010_LESS(CPU_TYPE) && bit < 16) USE_CYCLES(-2);	/* NGL: 68000 timing (fx68k) */
 
 	FLAG_Z = *r_dst & mask;
 	*r_dst &= ~mask;
@@ -3137,6 +3147,8 @@ M68KMAKE_OP(bset, 32, r, d)
 	uint* r_dst = &DY;
 	uint mask = 1 << (DX & 0x1f);
 
+	if(CPU_TYPE_IS_010_LESS(CPU_TYPE) && (DX & 0x1f) < 16) USE_CYCLES(-2);	/* NGL: 68000 timing (fx68k) */
+
 	FLAG_Z = *r_dst & mask;
 	*r_dst |= mask;
 }
@@ -3156,7 +3168,10 @@ M68KMAKE_OP(bset, 8, r, .)
 M68KMAKE_OP(bset, 32, s, d)
 {
 	uint* r_dst = &DY;
-	uint mask = 1 << (OPER_I_8() & 0x1f);
+	uint bit = OPER_I_8() & 0x1f;
+	uint mask = 1 << bit;
+
+	if(CPU_TYPE_IS_010_LESS(CPU_TYPE) && bit < 16) USE_CYCLES(-2);	/* NGL: 68000 timing (fx68k) */
 
 	FLAG_Z = *r_dst & mask;
 	*r_dst |= mask;
@@ -3448,6 +3463,8 @@ M68KMAKE_OP(chk, 16, ., d)
 		return;
 	}
 	FLAG_N = (src < 0)<<7;
+	if(CPU_TYPE_IS_010_LESS(CPU_TYPE) && (src > bound || MAKE_INT_16(MASK_OUT_ABOVE_16(bound - src)) < 0))
+		USE_CYCLES(-2);	/* NGL: 68000 timing (fx68k) */
 	m68ki_exception_trap(EXCEPTION_CHK);
 }
 
@@ -3466,6 +3483,9 @@ M68KMAKE_OP(chk, 16, ., .)
 		return;
 	}
 	FLAG_N = (src < 0)<<7;
+	if(CPU_TYPE_IS_010_LESS(CPU_TYPE) && (src > bound || MAKE_INT_16(MASK_OUT_ABOVE_16(bound - src)) < 0))
+		USE_CYCLES(-2);	/* NGL: 68000 timing (fx68k) */
+	if(CPU_TYPE_IS_010_LESS(CPU_TYPE)) USE_CYCLES(CYC_INSTRUCTION[REG_IR] - 10);	/* NGL: the trap keeps the EA time (fx68k) */
 	m68ki_exception_trap(EXCEPTION_CHK);
 }
 
@@ -4370,6 +4390,7 @@ M68KMAKE_OP(divs, 16, ., d)
 	sint quotient;
 	sint remainder;
 
+	if(src != 0 && CPU_TYPE_IS_010_LESS(CPU_TYPE)) USE_CYCLES(ngl_divs_cycles(*r_dst, src) - 158);	/* NGL: 68000 timing */
 	if(src != 0)
 	{
 		if((uint32)*r_dst == 0x80000000 && src == -1)
@@ -4408,6 +4429,7 @@ M68KMAKE_OP(divs, 16, ., .)
 	sint quotient;
 	sint remainder;
 
+	if(src != 0 && CPU_TYPE_IS_010_LESS(CPU_TYPE)) USE_CYCLES(ngl_divs_cycles(*r_dst, src) - 158);	/* NGL: 68000 timing */
 	if(src != 0)
 	{
 		if((uint32)*r_dst == 0x80000000 && src == -1)
@@ -4435,6 +4457,7 @@ M68KMAKE_OP(divs, 16, ., .)
 		FLAG_V = VFLAG_SET;
 		return;
 	}
+	if(CPU_TYPE_IS_010_LESS(CPU_TYPE)) USE_CYCLES(CYC_INSTRUCTION[REG_IR] - 158);	/* NGL: the trap keeps the EA time (fx68k) */
 	m68ki_exception_trap(EXCEPTION_ZERO_DIVIDE);
 }
 
@@ -4444,6 +4467,7 @@ M68KMAKE_OP(divu, 16, ., d)
 	uint* r_dst = &DX;
 	uint src = MASK_OUT_ABOVE_16(DY);
 
+	if(src != 0 && CPU_TYPE_IS_010_LESS(CPU_TYPE)) USE_CYCLES(ngl_divu_cycles(*r_dst, src) - 140);	/* NGL: 68000 timing */
 	if(src != 0)
 	{
 		uint quotient = *r_dst / src;
@@ -4470,6 +4494,7 @@ M68KMAKE_OP(divu, 16, ., .)
 	uint* r_dst = &DX;
 	uint src = M68KMAKE_GET_OPER_AY_16;
 
+	if(src != 0 && CPU_TYPE_IS_010_LESS(CPU_TYPE)) USE_CYCLES(ngl_divu_cycles(*r_dst, src) - 140);	/* NGL: 68000 timing */
 	if(src != 0)
 	{
 		uint quotient = *r_dst / src;
@@ -4487,6 +4512,7 @@ M68KMAKE_OP(divu, 16, ., .)
 		FLAG_V = VFLAG_SET;
 		return;
 	}
+	if(CPU_TYPE_IS_010_LESS(CPU_TYPE)) USE_CYCLES(CYC_INSTRUCTION[REG_IR] - 140);	/* NGL: the trap keeps the EA time (fx68k) */
 	m68ki_exception_trap(EXCEPTION_ZERO_DIVIDE);
 }
 
@@ -7388,16 +7414,7 @@ M68KMAKE_OP(muls, 16, ., d)
 {
 	uint* r_dst = &DX;
 	uint x = MAKE_INT_16(DY);
-	if(CPU_TYPE_IS_010_LESS(CPU_TYPE)) {
-		uint c = 0;
-		for (uint y = x, f = 0; y; y>>=1) {
-			if ((y&1) != f) {
-				c += 2;
-				f = 1 - f;
-			}
-		}
-		USE_CYCLES(c);
-	}
+	if(CPU_TYPE_IS_010_LESS(CPU_TYPE)) USE_CYCLES(ngl_muls_cycles(x));	/* NGL: 68000 timing (fx68k) */
 
 	uint res = MASK_OUT_ABOVE_32(x * MAKE_INT_16(MASK_OUT_ABOVE_16(*r_dst)));
 
@@ -7414,16 +7431,7 @@ M68KMAKE_OP(muls, 16, ., .)
 {
 	uint* r_dst = &DX;
 	uint x = MAKE_INT_16(M68KMAKE_GET_OPER_AY_16);
-	if(CPU_TYPE_IS_010_LESS(CPU_TYPE)) {
-		uint c = 0;
-		for (uint y = x, f = 0; y; y>>=1) {
-			if ((y&1) != f) {
-				c += 2;
-				f = 1 - f;
-			}
-		}
-		USE_CYCLES(c);
-	}
+	if(CPU_TYPE_IS_010_LESS(CPU_TYPE)) USE_CYCLES(ngl_muls_cycles(x));	/* NGL: 68000 timing (fx68k) */
 	uint res = MASK_OUT_ABOVE_32(x * MAKE_INT_16(MASK_OUT_ABOVE_16(*r_dst)));
 
 	*r_dst = res;

@@ -17,6 +17,8 @@
 #define STATE_VERSION 1u
 #define STATE_ARCADE  0x100u   /* added to the version: saved in arcade mode (its layout has the MVS part) */
 
+void ngl_mus_restore_context(const void *src);
+
 struct ngstate {
     uint8_t *buf;
     size_t pos, cap;
@@ -56,6 +58,8 @@ static char s_path[1024];
 
 bool st_saving(const ngstate_t *s) { return s->saving; }
 void st_fail(ngstate_t *s) { s->err = true; }
+
+bool st_more(const ngstate_t *s) { return s->saving || (!s->err && s->pos < s->cap); }
 
 void st_io(ngstate_t *s, void *p, size_t n)
 {
@@ -169,7 +173,7 @@ static void machine_state(ngstate_t *s)
         if (!ctx) { s->err = true; return; }
         if (s->saving) m68k_get_context(ctx);
         st_io(s, ctx, n);
-        if (!s->saving && !s->err) m68k_set_context(ctx);
+        if (!s->saving && !s->err) ngl_mus_restore_context(ctx);
         free(ctx);
     }
     { extern int ngl_int_carry; ST_IO(s, ngl_int_carry); }
@@ -183,13 +187,16 @@ static void machine_state(ngstate_t *s)
     hle_state(s);
     sound_state(s);
     recomp_state(s);
+    hle_state_tail(s);   /* optional tail (0.15): BIOS eye-catcher */
+    sound_state_tail(s); /* optional tail (0.16): Z80 NMI gate */
+    if (ng->sys == SYS_CD) cd_dma_state_tail(s);
 }
 
 static bool write_file(const char *path, const FileHeader *h, const void *data, size_t n)
 {
     char tmp[1100];
     snprintf(tmp, sizeof tmp, "%s.tmp", path);
-    FILE *f = fopen(tmp, "wb");
+    FILE *f = plat_fopen(tmp, "wb");
     if (!f) return false;
     bool ok = fwrite(h, sizeof *h, 1, f) == 1 && fwrite(data, 1, n, f) == n;
     ok = fclose(f) == 0 && ok;
@@ -239,7 +246,7 @@ static bool read_header(FILE *f, FileHeader *h)
 
 bool state_info(const char *path, time_t *when)
 {
-    FILE *f = fopen(path, "rb");
+    FILE *f = plat_fopen(path, "rb");
     if (!f) return false;
     FileHeader h;
     bool ok = read_header(f, &h);
@@ -250,7 +257,7 @@ bool state_info(const char *path, time_t *when)
 
 bool state_load(const char *path)
 {
-    FILE *f = fopen(path, "rb");
+    FILE *f = plat_fopen(path, "rb");
     if (!f) { set_error("empty slot"); return false; }
     FileHeader h;
     if (!read_header(f, &h)) { fclose(f); return false; }
@@ -283,4 +290,39 @@ bool state_load(const char *path)
     free(backup.buf);
     adopt_run_mode(&s);
     return true;
+}
+
+typedef struct {
+    uint64_t saved_at, modified_at;
+    int slot;
+} StateSlot;
+
+static int newest_slot_first(const void *a, const void *b)
+{
+    const StateSlot *left = a, *right = b;
+    if (left->saved_at != right->saved_at) return left->saved_at > right->saved_at ? -1 : 1;
+    if (left->modified_at != right->modified_at) return left->modified_at > right->modified_at ? -1 : 1;
+    return left->slot - right->slot;
+}
+
+int state_load_latest(void)
+{
+    StateSlot slots[STATE_SLOTS];
+    int count = 0;
+    for (int slot = 1; slot <= STATE_SLOTS; slot++) {
+        FILE *file = plat_fopen(state_slot_path(slot), "rb");
+        if (!file) continue;
+        FileHeader header;
+        if (read_header(file, &header))
+            slots[count++] = (StateSlot){ header.time, plat_file_write_time(file), slot };
+        fclose(file);
+    }
+
+    qsort(slots, count, sizeof *slots, newest_slot_first);
+    for (int i = 0; i < count; i++) {
+        int slot = slots[i].slot;
+        if (state_load(state_slot_path(slot))) return slot;
+        port_log("Auto-load slot %d failed: %s\n", slot, state_error());
+    }
+    return count ? -1 : 0;
 }

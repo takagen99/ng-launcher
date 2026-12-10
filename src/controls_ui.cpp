@@ -11,7 +11,7 @@ namespace controls {
 using neoui::Row;
 
 static const char *const INPUT_NAMES[NGI_COUNT] = { "UP", "DOWN", "LEFT", "RIGHT", "A", "B", "C", "D", "START", "SELECT",
-                                                    "A+B", "C+D", "B+C", "A+B+C", "COIN" };
+                                                    "A+B", "C+D", "B+C", "A+B+C", "COIN", "A+B+C+D" };
 
 struct Ctx {
     NglInputMap *map;
@@ -104,7 +104,7 @@ static void set_key(neoui::Menu &menu, Ctx &c, int p, int i, int sc)
 {
     std::string moved;
     if (sc)
-        for (int q = 0; q < 2; q++)
+        for (int q = 0; q < NGI_PLAYERS; q++)
             for (int j = 0; j < NGI_COUNT; j++)
                 if ((q != p || j != i) && c.map->key[q][j] == sc) { c.map->key[q][j] = 0; moved = who(q, j); }
     c.map->key[p][i] = sc;
@@ -152,7 +152,7 @@ static void start_capture(neoui::Menu &menu, std::shared_ptr<Ctx> c, int p, bool
     });
 }
 
-/* rows of a player page: 0 KEYBOARD, 1..10 keys, 11 GAMEPAD, 12 controller, 13..22 buttons, 23 reset */
+/* First editable row in each section, accounting for the headers and controller name. */
 enum { ROW_KEYS = 1, ROW_PADS = ROW_KEYS + NGI_COUNT + 2 };
 
 static void player_page(neoui::Menu &menu, std::shared_ptr<Ctx> c, int p)
@@ -194,9 +194,12 @@ static void player_page(neoui::Menu &menu, std::shared_ptr<Ctx> c, int p)
             NglInputMap d;
             ngl_input_defaults(&d);
             for (int i = 0; i < NGI_COUNT; i++) { c->map->key[p][i] = d.key[p][i]; c->map->pad[p][i] = d.pad[p][i]; }
-            for (int i = 0; i < NGI_COUNT; i++)          /* keys the other player took meanwhile */
-                for (int j = 0; j < NGI_COUNT; j++)
-                    if (c->map->key[1 - p][j] == c->map->key[p][i]) c->map->key[1 - p][j] = 0;
+            for (int q = 0; q < NGI_PLAYERS; q++) {
+                if (q == p) continue;
+                for (int i = 0; i < NGI_COUNT; i++)
+                    for (int j = 0; j < NGI_COUNT; j++)
+                        if (c->map->key[q][j] == c->map->key[p][i]) c->map->key[q][j] = 0;
+            }
             c->changed();
         }, "the default keys and buttons of this player"));
         return rows;
@@ -208,26 +211,49 @@ static void player_page(neoui::Menu &menu, std::shared_ptr<Ctx> c, int p)
     }, "A:SET  Y:CLEAR  B:BACK");
 }
 
-void open(neoui::Menu &menu, NglInputMap &map, std::function<void()> changed, std::function<std::string(int)> pad_name)
+static void open_controls(neoui::Menu &menu, NglInputMap &map, std::function<void()> changed,
+                          std::function<std::string(int)> pad_name,
+                          std::function<bool()> has_game_layout, std::function<void()> use_global)
 {
     auto c = std::make_shared<Ctx>();
     c->map = &map;
     c->changed = std::move(changed);
     c->pad_name = std::move(pad_name);
     neoui::Menu *m = &menu;
-    menu.push("CONTROLS", [m, c]() {
+    menu.push(use_global ? "GAME CONTROLS" : "CONTROLS", [m, c, has_game_layout, use_global]() {
         std::vector<Row> rows;
-        for (int p = 0; p < 2; p++) {
+        if (has_game_layout)
+            rows.push_back(neoui::info("LAYOUT", has_game_layout() ? "THIS GAME" : "GLOBAL"));
+        for (int p = 0; p < NGI_PLAYERS; p++) {
             rows.push_back(neoui::page_row("PLAYER " + std::to_string(p + 1), [m, c, p]() { player_page(*m, c, p); },
-                                           p == 0 ? "first gamepad and keyboard" : "second gamepad and keyboard", true,
+                                           p < 2 ? "gamepad and keyboard" : "for 4-player games", true,
                                            [c, p]() {
                                                std::string n = c->pad_name(p);
                                                return n.empty() ? std::string("KEYBOARD") : neoui::upper(n);
                                            }));
         }
         rows.push_back(neoui::action("RESET ALL TO DEFAULTS", [c]() { ngl_input_defaults(c->map); c->changed(); }));
+        if (use_global)
+            rows.push_back(neoui::action("USE GLOBAL CONTROLS", use_global,
+                                         "follow the global layout again", has_game_layout()));
         return rows;
     });
+}
+
+void open(neoui::Menu &menu, NglInputMap &map, std::function<void()> changed,
+          std::function<std::string(int)> pad_name)
+{
+    open_controls(menu, map, std::move(changed), std::move(pad_name), {}, {});
+}
+
+void open_game(neoui::Menu &menu, const NglInputMap &global, std::optional<NglInputMap> &game,
+               std::function<void()> changed, std::function<std::string(int)> pad_name)
+{
+    /* Opening the editor alone does not turn the inherited layout into a game override. */
+    auto draft = std::make_shared<NglInputMap>(game.value_or(global));
+    open_controls(menu, *draft, [draft, &game, changed]() { game = *draft; changed(); },
+                  std::move(pad_name), [&game]() { return game.has_value(); },
+                  [draft, &global, &game, changed]() { *draft = global; game.reset(); changed(); });
 }
 
 } // namespace controls

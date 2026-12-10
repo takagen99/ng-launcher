@@ -9,8 +9,15 @@
  * - The menu (Select+Start on a gamepad, Esc or F1 on the keyboard) pauses the game and offers shader, video,
  *   audio and game settings; settings are shared with the library frontend (settings.h). */
 #define GL_GLEXT_PROTOTYPES 1
+#ifdef __APPLE__
+/* NGL macOS: GL lives in the OpenGL framework; silencing the 10.14 deprecation notices keeps
+ * the build output readable (OpenGL still works on every macOS that runs SDL2) */
+#define GL_SILENCE_DEPRECATION 1
+#include <OpenGL/gl3.h>
+#else
 #include <GL/gl.h>
 #include <GL/glext.h>
+#endif
 #ifdef _WIN32
 /* Windows' opengl32.dll exports only OpenGL 1.1; the framebuffer functions come from the driver */
 static PFNGLGENFRAMEBUFFERSPROC p_glGenFramebuffers;
@@ -30,6 +37,7 @@ static PFNGLBLITFRAMEBUFFERPROC p_glBlitFramebuffer;
 #include "imgui_impl_opengl3.h"
 #include "imgui_impl_sdl2.h"
 #include "settings.h"
+#include "fullscreen.h"
 #include "ngcd.h"
 #include "neoui.h"
 #include "controls_ui.h"
@@ -58,18 +66,21 @@ extern "C" {
 int present_state_slot(void);
 void present_state_slot_step(int d);
 void present_state_done(int action, bool ok, const char *msg);
+void present_auto_load_state(void);
 void present_notify(const char *msg);
 size_t hle_dips_text(char *buf, size_t n);
 const char *cart_title(const char *set, const char **year, const char **maker);
 int present_open(const char *game_path, int scale, bool fullscreen);
 void present_event(const SDL_Event *e);
 bool present_menu_active(void);
+void present_cursor_sync(void);
 void present_toggle_menu(void);
 void present_toggle_fullscreen(void);
 int present_frame(const uint32_t *fb, int w, int h);
 int present_volume(void);
 void present_close(void);
-void present_game_settings(const char *game_path, int *region, int dip[10], int count[2], int *mvs, int *free_play, int *wide);
+void present_game_settings(const char *game_path, int *region, int dip[10], int count[2], int *mvs, int *free_play,
+                           int *cpu_speed, int *wide);
 const NglInputMap *present_input_map(void);
 int present_frame_rate_mode(void);
 double present_refresh_hz(void);
@@ -160,10 +171,12 @@ SDL_Window *win = nullptr;
 SDL_GLContext glctx = nullptr;
 GLuint tex_src = 0, fbo_src = 0, tex_out = 0, fbo_out = 0;
 int src_w = 0, src_h = 0, out_w = 0, out_h = 0;
+bool window_multisampled = false;
 size_t frame_count = 0;
 
 ngl::Settings cfg;
 ngl::GameSettings gcfg;
+bool auto_crop = false;
 std::string game_name, game_title, game_path_s;
 
 libra_gl_filter_chain_t chain = nullptr;
@@ -207,6 +220,16 @@ bool dips_loaded = false;
 bool game_dirty = false;          /* region/DIPs changed: needs a restart */
 
 void say(const std::string &s) { toast = s; toast_until = SDL_GetTicks() + 4000; }
+
+bool game_is_fullscreen()
+{
+    return (SDL_GetWindowFlags(win) & SDL_WINDOW_FULLSCREEN) != 0;
+}
+
+void set_game_fullscreen(bool enabled)
+{
+    if (const char *message = set_window_fullscreen(win, enabled, cfg.exclusive_fullscreen)) say(message);
+}
 
 void free_chain()
 {
@@ -290,7 +313,10 @@ void save_all()
     /* re-read the global file first: the library frontend may have changed other entries meanwhile */
     ngl::Settings disk = ngl::load_settings();
     disk.fullscreen = cfg.fullscreen;
+    disk.exclusive_fullscreen = cfg.exclusive_fullscreen;
     disk.scale_mode = cfg.scale_mode; disk.aspect = cfg.aspect; disk.smooth = cfg.smooth; disk.volume = cfg.volume;
+    disk.fullscreen_integer_scale = cfg.fullscreen_integer_scale;
+    disk.picture_width = cfg.picture_width;
     disk.shader_on = cfg.shader_on; disk.shader = cfg.shader; disk.shader_params = cfg.shader_params;
     disk.shader_dir = cfg.shader_dir;
     disk.input = cfg.input;
@@ -326,6 +352,16 @@ void load_dips()
 }
 
 /* ---------- picture ------------------------------------------------------------------ */
+bool cartridge_uses_304_pixels(const char *set)
+{
+    static const char *const narrow_sets[] = {
+#include "cart_picture_width.inc"
+    };
+    for (const char *name : narrow_sets)
+        if (strcasecmp(set, name) == 0) return true;
+    return false;
+}
+
 void ensure_tex(GLuint &tex, GLuint &fbo, int &cw, int &ch, int w, int h, bool linear)
 {
     if (!tex) { glGenTextures(1, &tex); glGenFramebuffers(1, &fbo); cw = ch = 0; }
@@ -357,12 +393,13 @@ void target_rect(int dw, int dh, int w, int h, int &x, int &y, int &rw, int &rh)
     /* STUDIO: "4:3" means the console's pixel shape: a widescreen picture keeps it and gets wider */
     double ar = cfg.aspect == ngl::ASPECT_4_3 ? 4.0 / 3.0 * w / 320.0 : (double)w / h;
     if (cfg.aspect == ngl::ASPECT_STRETCH) { x = 0; y = 0; rw = dw; rh = dh; ngl_pixel_aspect = (double)rw / w / ((double)rh / h); return; }
-    if (cfg.scale_mode == ngl::SCALE_INTEGER && dh >= h) {
+    if (cfg.scale_mode == ngl::SCALE_INTEGER && dh >= h && dw >= std::lround(h * ar)) {
         int k = dh / h;
+        if (cfg.fullscreen_integer_scale && (SDL_GetWindowFlags(win) & SDL_WINDOW_FULLSCREEN))
+            k = std::min(k, cfg.fullscreen_integer_scale);
         while (k > 1 && (int)std::lround(k * h * ar) > dw) k--;
         rh = k * h;
         rw = (int)std::lround(rh * ar);
-        if (rw > dw) { rw = dw; }
     } else {
         rh = dh; rw = (int)std::lround(dh * ar);
         if (rw > dw) { rw = dw; rh = (int)std::lround(dw / ar); }
@@ -465,10 +502,17 @@ void draw_picture(const uint32_t *fb, int w, int h)
 {
     int dw, dh;
     SDL_GL_GetDrawableSize(win, &dw, &dh);
+    int source_width = w;
+    int width_mode = gcfg.picture_width == ngl::WIDTH_GLOBAL ? cfg.picture_width : gcfg.picture_width;
+    if (w == 320 && (width_mode == ngl::WIDTH_304 || (width_mode == ngl::WIDTH_AUTO && auto_crop))) {
+        fb += 8;
+        w = 304;
+    }
     ensure_tex(tex_src, fbo_src, src_w, src_h, w, h, cfg.smooth && !chain);
-    glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
+    glPixelStorei(GL_UNPACK_ROW_LENGTH, source_width == w ? 0 : source_width);
     glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
     glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, w, h, GL_BGRA, GL_UNSIGNED_BYTE, fb);
+    glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
     int x, y, rw, rh;
     target_rect(dw, dh, w, h, x, y, rw, rh);
     glBindFramebuffer(GL_FRAMEBUFFER, 0);
@@ -508,11 +552,26 @@ void draw_picture(const uint32_t *fb, int w, int h)
         }
     }
     /* unshaded: texture row 0 is the top line, so flip vertically while copying */
-    glBindFramebuffer(GL_READ_FRAMEBUFFER, fbo_src);
-    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
     /* STUDIO: an HD frame (hd.c) shrunk to the window is filtered, so the HD picture does not alias */
     bool hd_shrink = ngl_present_scale > 1 && rw < w;
-    glBlitFramebuffer(0, 0, w, h, x, gy + rh, x + rw, gy, GL_COLOR_BUFFER_BIT, cfg.smooth || hd_shrink ? GL_LINEAR : GL_NEAREST);
+    GLenum filter = cfg.smooth || hd_shrink ? GL_LINEAR : GL_NEAREST;
+    GLuint read_fbo = fbo_src;
+    if (window_multisampled && (w != rw || h != rh)) {
+        /* A blit involving the multisampled window framebuffer cannot scale.
+         * Scale in a single-sample framebuffer first, then use a same-size blit
+         * into the window, as for the output of a shader preset. */
+        ensure_tex(tex_out, fbo_out, out_w, out_h, rw, rh, false);
+        glBindFramebuffer(GL_READ_FRAMEBUFFER, fbo_src);
+        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, fbo_out);
+        glBlitFramebuffer(0, 0, w, h, 0, 0, rw, rh, GL_COLOR_BUFFER_BIT, filter);
+        read_fbo = fbo_out;
+        w = rw;
+        h = rh;
+        filter = GL_NEAREST;
+    }
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, read_fbo);
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
+    glBlitFramebuffer(0, 0, w, h, x, gy + rh, x + rw, gy, GL_COLOR_BUFFER_BIT, filter);
     glBindFramebuffer(GL_FRAMEBUFFER, 0);
 }
 
@@ -580,7 +639,24 @@ const LayoutParam layout_params[] = {
 /* Preset browser. The first page lists the collections (the bundled Sonkun, guest and crt-royale presets, plus an own folder
    if one is set); below them the folders are walked like a file browser, so Sonkun's
    mask / flat or curved screen / 1080p, 1440p, 4k layout becomes nested pages. */
-struct Collection { std::string name, dir, desc; bool files_only; };
+struct Collection { std::string name, dir, desc; bool files_only; std::string only; };   /* only: file-name prefix the
+    presets must have, "-prefix" = must not have (two collections share crt/) */
+static bool name_in(const std::string &only, const std::string &file)
+{
+    if (only.empty()) return true;
+    bool neg = only[0] == '-';
+    std::string pre = neg ? only.substr(1) : only;
+    bool has = strncasecmp(file.c_str(), pre.c_str(), pre.size()) == 0;
+    return neg ? !has : has;
+}
+/* the preset at path belongs to collection c */
+static bool in_collection(const Collection &c, const std::string &path)
+{
+    if (path.compare(0, c.dir.size() + 1, c.dir + "/") != 0) return false;
+    std::string rel = path.substr(c.dir.size() + 1);
+    if (c.files_only && rel.find('/') != std::string::npos) return false;
+    return name_in(c.only, rel);
+}
 
 std::vector<Collection> collections()
 {
@@ -588,8 +664,9 @@ std::vector<Collection> collections()
     const std::string b = ngl::bundled_shader_dir();
     if (!b.empty()) {
         v.push_back({ "SONKUN", b + "/sonkun", "Sonkun's crt-guest-advanced-hd presets: mask, screen, resolution", false });
-        v.push_back({ "GUEST", b + "/crt", "guest(r)'s own crt-guest-advanced presets", true });
-        v.push_back({ "CRT-ROYALE", b + "/presets", "TroggleMonkey's crt-royale: full presets and crt-royale-fast (with 4k)", false });
+        v.push_back({ "GUEST", b + "/crt", "guest(r)'s own crt-guest-advanced presets", true, "crt-guest" });
+        v.push_back({ "CRT-ROYALE", b + "/presets", "TroggleMonkey's crt-royale: full presets, fake-bloom and crt-royale-fast (with 4k)", false });
+        v.push_back({ "MORE CRT", b + "/crt", "EasyMode's crt-aperture", true, "-crt-guest" });
     }
     struct stat st;
     if (!cfg.shader_dir.empty() && stat(cfg.shader_dir.c_str(), &st) == 0 && S_ISDIR(st.st_mode))
@@ -619,7 +696,8 @@ static bool has_presets(const std::string &dir, int depth = 0)
 
 /* folders and .slangp files of a directory; flat-screen folders before curved ones. Folders without presets
    (shader passes, textures) and "refs" (fragments other presets include) are left out. */
-void list_dir(const std::string &dir, bool files_only, std::vector<std::string> &dirs, std::vector<std::string> &files)
+void list_dir(const std::string &dir, bool files_only, std::vector<std::string> &dirs, std::vector<std::string> &files,
+              const std::string &only = "")
 {
     DIR *d = opendir(dir.c_str());
     if (!d) return;
@@ -630,7 +708,7 @@ void list_dir(const std::string &dir, bool files_only, std::vector<std::string> 
         struct stat st;
         if (stat((dir + "/" + n).c_str(), &st)) continue;
         if (S_ISDIR(st.st_mode)) { if (!files_only && low != "refs" && has_presets(dir + "/" + n)) dirs.push_back(n); }
-        else if (low.size() > 7 && low.compare(low.size() - 7, 7, ".slangp") == 0) files.push_back(n);
+        else if (low.size() > 7 && low.compare(low.size() - 7, 7, ".slangp") == 0 && name_in(only, n)) files.push_back(n);
     }
     closedir(d);
     auto key = [](const std::string &a) { return plat_strcasestr(a.c_str(), "flat") ? "0" + a : "1" + a; };
@@ -697,7 +775,7 @@ std::string preset_label(const std::string &path)
 std::string preset_where(const std::string &path)
 {
     for (auto &c : collections()) {
-        if (path.compare(0, c.dir.size() + 1, c.dir + "/") != 0) continue;
+        if (!in_collection(c, path)) continue;
         std::string t = c.name, rel = path.substr(c.dir.size() + 1);
         for (size_t s; (s = rel.find('/')) != std::string::npos; rel = rel.substr(s + 1)) t += " / " + pretty(rel.substr(0, s));
         return t;
@@ -705,10 +783,10 @@ std::string preset_where(const std::string &path)
     return path;
 }
 
-void open_browser(const std::string &dir, const std::string &title, bool files_only)
+void open_browser(const std::string &dir, const std::string &title, bool files_only, const std::string &only = "")
 {
     auto dirs = std::make_shared<std::vector<std::string>>(), files = std::make_shared<std::vector<std::string>>();
-    list_dir(dir, files_only, *dirs, *files);
+    list_dir(dir, files_only, *dirs, *files, only);
     auto labels = std::make_shared<std::vector<std::string>>(preset_labels(*files));
     menu.push(title, [dir, title, dirs, files, labels]() {
         std::vector<Row> rows;
@@ -762,7 +840,7 @@ void shader_check(int every)
     for (auto &c : collections()) {
         if (c.files_only) {
             std::vector<std::string> dirs, files;
-            list_dir(c.dir, true, dirs, files);
+            list_dir(c.dir, true, dirs, files, c.only);
             for (auto &f : files) { if (load_preset(c.dir + "/" + f, {})) ok++; else { bad++; fprintf(stderr, "FAIL %s: %s\n", f.c_str(), shader_error.c_str()); } }
         } else shader_check_dir(c.dir, every, ok, bad);
     }
@@ -777,18 +855,18 @@ void open_presets(bool walk_to_current)
         std::vector<Row> rows;
         if (cols->empty()) rows.push_back(neoui::header("BUNDLED SHADERS NOT FOUND"));
         for (auto &c : *cols) {
-            bool here = chain && chain_preset.compare(0, c.dir.size() + 1, c.dir + "/") == 0;
+            bool here = chain && in_collection(c, chain_preset);
             Collection cc = c;
-            rows.push_back(neoui::page_row(c.name, [cc]() { open_browser(cc.dir, cc.name, cc.files_only); }, c.desc, true,
+            rows.push_back(neoui::page_row(c.name, [cc]() { open_browser(cc.dir, cc.name, cc.files_only, cc.only); }, c.desc, true,
                                            [here]() { return std::string(here ? "*" : ""); }));
         }
         return rows;
     });
     if (!walk_to_current || !chain) return;
     for (auto &c : *cols) {
-        if (chain_preset.compare(0, c.dir.size() + 1, c.dir + "/") != 0) continue;
+        if (!in_collection(c, chain_preset)) continue;
         std::string t = c.name;
-        open_browser(c.dir, t, c.files_only);
+        open_browser(c.dir, t, c.files_only, c.only);
         std::string rel = chain_preset.substr(c.dir.size() + 1), dir = c.dir;
         for (size_t s; !c.files_only && (s = rel.find('/')) != std::string::npos; rel = rel.substr(s + 1)) {
             dir += "/" + rel.substr(0, s);
@@ -927,8 +1005,22 @@ void display_page()
                                      [](int v) { shader_scope = v; menu_dirty = true; }, "where the shader choice is stored"));
         if (!shader_error.empty()) rows.push_back(neoui::header("ERROR: " + upper(shader_error)));
         rows.push_back(neoui::header("PICTURE"));
+        rows.push_back(neoui::choice("DEFAULT PICTURE WIDTH", { "AUTO", "304 PIXELS", "320 PIXELS" },
+                                     []() { return cfg.picture_width; },
+                                     [](int v) { cfg.picture_width = v; menu_dirty = true; },
+                                     "Auto uses the known cartridge width or 320 pixels"));
+        rows.push_back(neoui::choice("THIS GAME WIDTH", { "GLOBAL", "AUTO", "304 PIXELS", "320 PIXELS" },
+                                     []() { return gcfg.picture_width + 1; },
+                                     [](int v) { gcfg.picture_width = v - 1; menu_dirty = true; },
+                                     "304 pixels crops 8 pixels on each side before shaders"));
         rows.push_back(neoui::choice("SCALING", { "FIT", "INTEGER" }, []() { return cfg.scale_mode; },
                                      [](int v) { cfg.scale_mode = v; menu_dirty = true; }));
+        rows.push_back(neoui::number("FULLSCREEN SCALE", []() {
+            return cfg.fullscreen_integer_scale ? std::to_string(cfg.fullscreen_integer_scale) + "X" : "AUTO";
+        }, [](int d) {
+            cfg.fullscreen_integer_scale = std::clamp(cfg.fullscreen_integer_scale + d, 0, ngl::MAX_FULLSCREEN_INTEGER_SCALE);
+            menu_dirty = true;
+        }, "Integer scaling only. Auto uses the largest scale that fits"));
         rows.push_back(neoui::choice("ASPECT RATIO", { "4:3", "SQUARE PIXELS", "STRETCH" }, []() { return cfg.aspect; },
                                      [](int v) { cfg.aspect = v; menu_dirty = true; }));
         /* STUDIO: flicker to transparency (video.c), applied at once */
@@ -944,12 +1036,19 @@ void display_page()
         rows.push_back(neoui::choice("FILTER", { "SHARP", "SMOOTH" }, []() { return cfg.smooth ? 1 : 0; },
                                      [](int v) { cfg.smooth = v != 0; menu_dirty = true; }, "used when no shader is active"));
         rows.push_back(neoui::choice("FULLSCREEN", { "OFF", "ON" },
-                                     []() { return (SDL_GetWindowFlags(win) & SDL_WINDOW_FULLSCREEN_DESKTOP) ? 1 : 0; },
-                                     [](int) {
-                                         present_toggle_fullscreen();
-                                         cfg.fullscreen = (SDL_GetWindowFlags(win) & SDL_WINDOW_FULLSCREEN_DESKTOP) != 0;
+                                     []() { return game_is_fullscreen() ? 1 : 0; },
+                                     [](int v) {
+                                         set_game_fullscreen(v != 0);
+                                         cfg.fullscreen = game_is_fullscreen();
                                          menu_dirty = true;
                                      }, "saved for the library and all games; F11 switches only for now"));
+        rows.push_back(neoui::choice("FULLSCREEN MODE", { "BORDERLESS", "EXCLUSIVE" },
+                                     []() { return cfg.exclusive_fullscreen ? 1 : 0; },
+                                     [](int v) {
+                                         cfg.exclusive_fullscreen = v != 0;
+                                         if (game_is_fullscreen()) set_game_fullscreen(true);
+                                         menu_dirty = true;
+                                     }, "shared by the library and games; uses the desktop resolution and refresh rate"));
         rows.push_back(neoui::choice("FRAME RATE", { "ORIGINAL (VRR)", "60 HZ (VSYNC)", "AUTO (EXPERIMENTAL)" },
                                      []() { return cfg.frame_rate; }, [](int v) { cfg.frame_rate = v; menu_dirty = true; },
                                      cfg.frame_rate == 0 ? (ngl_mvs ? "59.19 Hz as on the arcade board; for VRR" : "59.60 Hz as on the console; for VRR")
@@ -974,6 +1073,9 @@ void game_page()
                                      "all games that support it; plays in the interpreter"));
         rows.push_back(neoui::choice("REGION", { "DEFAULT", "JAPAN", "USA", "EUROPE" }, []() { return gcfg.region + 1; },
                                      [](int v) { gcfg.region = v - 1; game_dirty = true; }, "language, texts and censorship"));
+        rows.push_back(neoui::choice("CPU SPEED", ngl::cpu_speed_names(), []() { return ngl::cpu_speed_index(gcfg.cpu_speed); },
+                                     [](int v) { gcfg.cpu_speed = ngl::cpu_speed_values()[(size_t)v]; ngl_set_cpu_speed(gcfg.cpu_speed); menu_dirty = true; },
+                                     "overclock against slowdown; not as on the hardware, takes effect at once"));
         if (dips.empty()) rows.push_back(neoui::header("NO SOFT DIP SETTINGS"));
         for (auto &o : dips) {
             DipOpt *op = &o;
@@ -1041,6 +1143,12 @@ void states_page(bool save)
     menu.pages.back().sel = state_slot - 1;
 }
 
+std::string game_pad_name(int player)
+{
+    const char *name = ngl_player_pad_name(player);
+    return name ? name : "";
+}
+
 void main_page()
 {
     menu.clear();
@@ -1060,12 +1168,20 @@ void main_page()
         rows.push_back(neoui::number("VOLUME", []() { return std::to_string(cfg.volume) + "%"; },
                                      [](int d) { cfg.volume = std::clamp(cfg.volume + d * 5, 0, 100); menu_dirty = true; }));
         rows.push_back(neoui::page_row("CONTROLS", []() {
-            controls::open(menu, cfg.input, []() { menu_dirty = true; }, [](int p) {
-                const char *n = ngl_player_pad_name(p);
-                return std::string(n ? n : "");
+            menu.push("CONTROLS", []() {
+                return std::vector<Row>{
+                    neoui::page_row("THIS GAME", []() {
+                        controls::open_game(menu, cfg.input, gcfg.input, []() {
+                            ngl::save_game_controls(game_name, game_title, gcfg.input);
+                        }, game_pad_name);
+                    }, "keyboard and gamepad bindings for this game"),
+                    neoui::page_row("GLOBAL", []() {
+                        controls::open(menu, cfg.input, []() { menu_dirty = true; }, game_pad_name);
+                    }, "default bindings for games that use the global layout")
+                };
             });
-        }, "keys and gamepad buttons of both players"));
-        rows.push_back(neoui::page_row("GAME SETTINGS", []() { game_page(); }, "region and soft DIPs"));
+        }, "keyboard and gamepad bindings"));
+        rows.push_back(neoui::page_row("GAME SETTINGS", []() { game_page(); }, "region, CPU speed and soft DIPs"));
         rows.push_back(neoui::action("RESTART GAME", []() { menu_action = 2; }));
         rows.push_back(neoui::action("QUIT TO LIBRARY", []() { menu_action = 1; }));
         rows.push_back(neoui::action("QUIT LAUNCHER", []() { menu_action = 5; }, "close the game and the library"));
@@ -1137,13 +1253,16 @@ void test_shot()
 } // namespace
 
 /* ---------- C interface for main.c --------------------------------------------------- */
-void present_game_settings(const char *game_path, int *region, int dip[10], int count[2], int *mvs, int *free_play, int *wide)
+void present_game_settings(const char *game_path, int *region, int dip[10], int count[2], int *mvs, int *free_play,
+                           int *cpu_speed, int *wide)
 {
     ngl::Settings s = ngl::load_settings();
-    ngl::GameSettings g = ngl::load_game_settings(ngl::game_settings_name(game_path));
+    const char *set = cart_settings_set();
+    ngl::GameSettings g = ngl::load_game_settings(set ? set : ngl::game_settings_name(game_path));
     *region = g.region >= 0 ? g.region : s.region;
     *mvs = g.system >= 0 ? g.system : s.mvs;
     *free_play = s.free_play;
+    *cpu_speed = g.cpu_speed;
     *wide = s.widescreen;   /* STUDIO */
     for (int i = 0; i < 10; i++) dip[i] = g.dip[i];
     for (int i = 0; i < 2; i++) count[i] = g.count[i];
@@ -1152,15 +1271,17 @@ void present_game_settings(const char *game_path, int *region, int dip[10], int 
 int present_open(const char *game_path, int scale, bool fullscreen)
 {
     game_path_s = game_path;
-    game_name = ngl::game_settings_name(game_path);
+    const char *set = cart_settings_set();
+    game_name = set ? set : ngl::game_settings_name(game_path);
     game_title = game_name;
     size_t gl = game_path_s.size();
-    if (gl > 4 && strcasecmp(game_path_s.c_str() + gl - 4, ".zip") == 0) {
+    if (set || (gl > 4 && strcasecmp(game_path_s.c_str() + gl - 4, ".zip") == 0)) {
         if (const char *t = cart_title(game_name.c_str(), nullptr, nullptr)) game_title = t;
     }
     cfg = ngl::load_settings();
     ngl_deflicker = cfg.deflicker; ngl_shadow_strength = 25 * (cfg.shadow + 1);   /* STUDIO */
     gcfg = ngl::load_game_settings(game_name);
+    auto_crop = ng->sys == SYS_AES && cartridge_uses_304_pixels(cart_set_name());
     play_stats = ngl::load_play_stats(game_name);
     play_stats.last_played = (long long)time(nullptr);
     ngl::save_play_stats(game_name, play_stats);
@@ -1172,9 +1293,9 @@ int present_open(const char *game_path, int scale, bool fullscreen)
     int w = 320 * scale, h = 240 * scale;
     win = SDL_CreateWindow("Neo Geo Launcher", SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED, w, h,
                            SDL_WINDOW_OPENGL | SDL_WINDOW_RESIZABLE | SDL_WINDOW_ALLOW_HIGHDPI |
-                           (fullscreen ? SDL_WINDOW_FULLSCREEN_DESKTOP : 0));
+                           (fullscreen && !cfg.exclusive_fullscreen ? SDL_WINDOW_FULLSCREEN_DESKTOP : 0));
     if (!win) { fprintf(stderr, "SDL_CreateWindow: %s\n", SDL_GetError()); return -1; }
-    if (fullscreen) SDL_SetWindowFullscreen(win, SDL_WINDOW_FULLSCREEN_DESKTOP);   /* Wayland may ignore the flag */
+    if (fullscreen) set_game_fullscreen(true);
     glctx = SDL_GL_CreateContext(win);
 #ifdef _WIN32
     p_glGenFramebuffers = (PFNGLGENFRAMEBUFFERSPROC)SDL_GL_GetProcAddress("glGenFramebuffers");
@@ -1185,16 +1306,20 @@ int present_open(const char *game_path, int scale, bool fullscreen)
 #endif
     if (!glctx) { fprintf(stderr, "OpenGL 3.3: %s\n", SDL_GetError()); return -1; }
     SDL_GL_MakeCurrent(win, glctx);
+    GLint samples = 0;
+    glGetIntegerv(GL_SAMPLES, &samples);
+    window_multisampled = samples > 0;
     SDL_GL_SetSwapInterval(0);                    /* pacing comes from the emulation loop */
     if (getenv("NGL_SHADER_DEBUG"))
-        fprintf(stderr, "GL %s / GLSL %s / %s\n", (const char *)glGetString(GL_VERSION),
-                (const char *)glGetString(GL_SHADING_LANGUAGE_VERSION), (const char *)glGetString(GL_RENDERER));
+        fprintf(stderr, "GL %s / GLSL %s / %s / window samples: %d\n", (const char *)glGetString(GL_VERSION),
+                (const char *)glGetString(GL_SHADING_LANGUAGE_VERSION), (const char *)glGetString(GL_RENDERER), samples);
     IMGUI_CHECKVERSION();
     ImGui::CreateContext();
     ImGuiIO &io = ImGui::GetIO();
     io.IniFilename = nullptr;
     neoui::load_font(exe_dir());
     ImGui_ImplSDL2_InitForOpenGL(win, glctx);
+    ImGui::GetIO().ConfigFlags |= ImGuiConfigFlags_NoMouseCursorChange;   /* the pointer is ours (hidden in fullscreen) */
     ImGui_ImplOpenGL3_Init("#version 330");
     apply_shader_settings();
 
@@ -1215,6 +1340,14 @@ void present_event(const SDL_Event *e)
 
 bool present_menu_active(void) { return menu_open; }
 
+/* the launcher has no mouse input: hide the pointer in fullscreen (issue #25); called once per frame */
+void present_cursor_sync(void)
+{
+    static int shown = -1;
+    int want = win && game_is_fullscreen() ? SDL_DISABLE : SDL_ENABLE;
+    if (want != shown) { SDL_ShowCursor(want); shown = want; }
+}
+
 void present_toggle_menu(void)
 {
     if (menu_open) { close_menu(); return; }
@@ -1226,8 +1359,7 @@ void present_toggle_menu(void)
 
 void present_toggle_fullscreen(void)
 {
-    Uint32 fl = SDL_GetWindowFlags(win) & SDL_WINDOW_FULLSCREEN_DESKTOP;
-    SDL_SetWindowFullscreen(win, fl ? 0 : SDL_WINDOW_FULLSCREEN_DESKTOP);
+    set_game_fullscreen(!game_is_fullscreen());
 }
 
 int present_state_slot(void) { return state_slot; }
@@ -1254,9 +1386,20 @@ void present_state_done(int action, bool ok, const char *msg)
 
 void present_notify(const char *msg) { say(msg); }
 
+void present_auto_load_state(void)
+{
+    if (!cfg.auto_load_state) return;
+    int slot = state_load_latest();
+    if (slot > 0) {
+        state_slot = slot;
+        port_log("Auto-loaded save state slot %d at frame %llu\n", slot, (unsigned long long)ng->frame);
+        present_state_done(4, true, nullptr);
+    } else if (slot < 0) say("COULD NOT AUTO-LOAD A SAVE STATE");
+}
+
 int present_volume(void) { return cfg.volume; }
 
-const NglInputMap *present_input_map(void) { return &cfg.input; }
+const NglInputMap *present_input_map(void) { return gcfg.input ? &*gcfg.input : &cfg.input; }
 
 /* FRAME RATE (see main.c): refresh rate of the display the window is on, re-read once a second */
 double present_refresh_hz(void)

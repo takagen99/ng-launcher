@@ -788,6 +788,122 @@ void m68k_set_instr_hook_callback(void  (*callback)(unsigned int pc))
 	CALLBACK_INSTR_HOOK = callback ? callback : default_instr_hook_callback;
 }
 
+int ngl_mus_in_insn;	/* NGL: set while an instruction handler runs */
+
+/* ---- NGL: bus wait states (see m68kcpu.h). Instruction stream fetches per instruction, as the 68000 does them
+   (checked against fx68k with wait states): a sequential instruction fetches as many words as it is long; a
+   jump discards the prefetch and fetches 2 words at the target. */
+unsigned char ngl_wz[16];
+int ngl_wait_any, ngl_imm_words, ngl_exc, ngl_wdone;
+uint ngl_last_wa, ngl_last_ra;		/* address after the last data write / read of the instruction */
+static unsigned char ngl_cls[0x10000];
+enum { NC_SEQ, NC_BCCB, NC_BCCW, NC_BRA, NC_DBCC, NC_JMP, NC_JSR, NC_RET, NC_STOP, NC_SRW, NC_DUMMYRD,
+       NC_MOVEMR, NC_TAS };
+
+void ngl_wait_set(const unsigned char wz[16])
+{
+	int i, any = 0;
+	for (i = 0; i < 16; i++) { ngl_wz[i] = wz[i]; any |= wz[i]; }
+	ngl_wait_any = any;
+	if (ngl_cls[0x4E75]) return;
+	for (i = 0; i < 0x10000; i++) {
+		uint op = i, mode = (op >> 3) & 7, c = NC_SEQ;
+		if ((op & 0xF000) == 0x6000) {
+			uint cond = (op >> 8) & 15;
+			c = cond < 2 ? NC_BRA : (op & 0xFF) ? NC_BCCB : NC_BCCW;
+		}
+		else if ((op & 0xF0F8) == 0x50C8) c = NC_DBCC;
+		else if ((op & 0xFFC0) == 0x4EC0) c = NC_JMP;
+		else if ((op & 0xFFC0) == 0x4E80) c = NC_JSR;
+		else if (op == 0x4E75 || op == 0x4E77 || op == 0x4E73) c = NC_RET;
+		else if (op == 0x4E72) c = NC_STOP;
+		else if ((op & 0xFFC0) == 0x46C0 || (op & 0xFFC0) == 0x44C0 || op == 0x027C || op == 0x007C || op == 0x0A7C
+		         || op == 0x023C || op == 0x003C || op == 0x0A3C) c = NC_SRW;
+		else if (mode >= 2 && (((op & 0xFF00) == 0x4200 && (op & 0xC0) != 0xC0) || (op & 0xF0C0) == 0x50C0
+		         || (op & 0xFFC0) == 0x40C0)) c = NC_DUMMYRD;
+		else if ((op & 0xFF80) == 0x4C80) c = NC_MOVEMR;
+		else if ((op & 0xFFC0) == 0x4AC0 && mode >= 2) c = NC_TAS;
+		ngl_cls[i] = (unsigned char)c;
+	}
+	ngl_cls[0x4E75] = NC_RET;
+}
+
+/* instruction stream words fetched before a trap the instruction raises (the refill at the handler is counted at
+   the vector jump) */
+static int ngl_exc_fetches(uint op, int len)
+{
+	(void)op;
+	return len - 1;		/* its extension words except the one already in the prefetch */
+}
+
+static int ngl_cond(uint cond)
+{
+	switch (cond & 15) {
+	case 0: return 1; case 1: return 0; case 2: return COND_HI(); case 3: return COND_LS();
+	case 4: return COND_CC(); case 5: return COND_CS(); case 6: return COND_NE(); case 7: return COND_EQ();
+	case 8: return COND_VC(); case 9: return COND_VS(); case 10: return COND_PL(); case 11: return COND_MI();
+	case 12: return COND_GE(); case 13: return COND_LT(); case 14: return COND_GT(); default: return COND_LE();
+	}
+}
+
+void ngl_insn_waits(void)
+{
+	uint op = REG_IR, ppc = REG_PPC, pc = REG_PC, mode = (op >> 3) & 7, reg = op & 7;
+	int len = ngl_imm_words + 1, wo = NGL_WZ(ppc), wn = NGL_WZ(pc) + NGL_WZ(pc + 2), c = 0;	/* wn: refill */
+	ngl_wdone = 1;
+	if (ngl_exc) {				/* trapped: refill already counted (m68ki_jump_vector) */
+		USE_CYCLES(ngl_exc_fetches(op, len) * wo);
+		return;
+	}
+	switch (ngl_cls[op]) {
+	case NC_SEQ: c = len * wo; break;
+	case NC_BCCB: c = pc == ppc + 2 ? wo : wn; break;
+	case NC_BCCW: c = pc == ppc + 4 ? 2 * wo : wn; break;
+	case NC_BRA: c = wn; break;
+	case NC_DBCC:
+		if (pc != ppc + 4) c = wn;			/* loop */
+		else if (ngl_cond(op >> 8)) c = 2 * wo;		/* condition true */
+		else c = 2 * wo + NGL_WZ(ppc + 2 + MAKE_INT_16(m68k_read_memory_16(ADDRESS_68K(ppc + 2))));
+							/* counter expired: one fetch at the target, discarded */
+		break;
+	case NC_JMP: case NC_JSR:
+		c = wn + ((mode == 7 && reg == 1) ? wo : 0);	/* abs.L: its second word */
+		break;
+	case NC_RET: c = wn; break;
+	case NC_STOP: c = 0; break;
+	case NC_SRW: c = (len + 1) * wo; break;
+	case NC_DUMMYRD: c = len * wo + (ngl_last_wa ? NGL_WZ(ngl_last_wa) * ((op & 0xC0) == 0x80 ? 2 : 1) : 0); break;
+	case NC_MOVEMR: c = len * wo + (ngl_last_ra ? NGL_WZ(ngl_last_ra) : 0); break;	/* one word more */
+	case NC_TAS: c = len * wo - NGL_WZ(ngl_last_wa); break;
+	}
+	USE_CYCLES(c);
+}
+
+/* NGL: 68000 base cycles that Musashi's table gets wrong, measured against fx68k (the cycle exact 68000 of the
+ * MiSTer cores) for every opcode; applied once to the 68000 table. */
+static void ngl_fix_68000_cycles(void)
+{
+	static int done;
+	unsigned op;
+	if (done) return;
+	done = 1;
+	for (op = 0; op < 0x10000; op++) {
+		unsigned hi = op >> 12, mode = (op >> 3) & 7, opm = (op >> 6) & 7, ea = op & 0x3f;
+		int reg_direct = mode <= 1, imm = ea == 0x3c, d = 0;
+		if (hi == 0x8 || hi == 0x9 || hi == 0xc || hi == 0xd) {
+			if (opm == 2 && reg_direct && !((hi == 0x8 || hi == 0xc) && mode == 1)) d = 2;   /* ADD/SUB/AND/OR.L Rn,Dn: 8 */
+			else if (opm == 7 && (hi == 0x9 || hi == 0xd) && reg_direct) d = 2;               /* ADDA/SUBA.L Rn,An: 8 */
+			else if (opm <= 1 && imm) d = -2;                                                 /* ADD/SUB/AND/OR.B/W #,Dn: 8 */
+			else if (opm == 3 && (hi == 0x9 || hi == 0xd) && imm) d = -2;                     /* ADDA/SUBA.W #,An: 12 */
+		}
+		else if ((op & 0xf1f8) == 0x5048) d = 4;                                                  /* ADDQ.W #,An: 8 */
+		else if ((op & 0xfff8) == 0x0280) d = 2;                                                  /* ANDI.L #,Dn: 16 */
+		else if ((op & 0xf1ff) == 0x013c) d = 2;                                                  /* BTST Dn,#: 10 */
+		else if ((op & 0xffc0) == 0x4ac0 && mode >= 2 && ea != 0x3a && ea != 0x3b && ea != 0x3c) d = -4;  /* TAS <mem>: 14+ */
+		if (d && m68ki_cycles[0][op]) m68ki_cycles[0][op] = (unsigned char)(m68ki_cycles[0][op] + d);
+	}
+}
+
 /* Set the CPU type. */
 void m68k_set_cpu_type(unsigned int cpu_type)
 {
@@ -797,6 +913,7 @@ void m68k_set_cpu_type(unsigned int cpu_type)
 			CPU_TYPE         = CPU_TYPE_000;
 			CPU_ADDRESS_MASK = 0x00ffffff;
 			CPU_SR_MASK      = 0xa71f; /* T1 -- S  -- -- I2 I1 I0 -- -- -- X  N  Z  V  C  */
+			ngl_fix_68000_cycles();
 			CYC_INSTRUCTION  = m68ki_cycles[0];
 			CYC_EXCEPTION    = m68ki_exception_cycle_table[0];
 			CYC_BCC_NOTAKE_B = -2;
@@ -1004,7 +1121,11 @@ int m68k_execute(int num_cycles)
 
 			/* Read an instruction and call its handler */
 			REG_IR = m68ki_read_imm_16();
+			ngl_mus_in_insn = 1;	/* NGL: an interrupt taken now (SR change) follows this instruction */
+			ngl_imm_words = 0; ngl_exc = 0; ngl_wdone = 0; ngl_last_wa = ngl_last_ra = 0;
 			m68ki_instruction_jump_table[REG_IR]();
+			ngl_mus_in_insn = 0;
+			if (ngl_wait_any && !ngl_wdone) ngl_insn_waits();
 			USE_CYCLES(CYC_INSTRUCTION[REG_IR]);
 
 			/* Trace m68k_exception, if necessary */

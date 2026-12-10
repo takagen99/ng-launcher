@@ -11,6 +11,15 @@
 #include <stdlib.h>
 #include "m68k.h"
 static int watch_vram = -1;
+/* diagnostics: NGL_LSPCLOG=prefix:F[:N] records frame F (and the next N-1) for the LSPC simulation (tools/lspc_sim): prefix.vram
+   (VRAM at the start of the frame), prefix.lo (zoom table), prefix.wr (LSPC register writes with line and
+   pixel) and prefix.spr (the sprites drawn per line) */
+static FILE *lspclog_wr, *lspclog_spr, *lspclog_pix;
+static long lspclog_frame = -1, lspclog_frames = 1;
+static char lspclog_prefix[512];
+static int lspclog_vpos(void) { return ng->vpos + 264 * (int)((long)ng->frame - lspclog_frame); }
+static int vram_log(uint16_t a, int pos);
+static void vram_retime(int idx, int pos);
 
 #define MAX_SPRITES      381
 #define MAX_PER_LINE     96
@@ -94,7 +103,9 @@ uint16_t video_lspc_read(uint32_t a)
     case 0x0: case 0x2: return ng->vram[ng->vram_addr];
     case 0x4: return ng->vram_mod;
     case 0x6: case 0xE: {
-        unsigned line = (unsigned)(ng->vpos + 0xF8) & 0x1FF;
+        /* line counter: $F8-$FF vertical sync, $100-$10F top border, $110-$1EF picture, $1F0-$1FF bottom
+           border (VBlank starts at $1F0); vpos 0 is $100, the first picture line (vpos 16) $110 */
+        unsigned line = ng->vpos < 0x100 ? (unsigned)ng->vpos + 0x100 : (unsigned)ng->vpos - 8;
         return (uint16_t)(line << 7 | (ng->anim_counter & 7));
     }
     }
@@ -103,7 +114,18 @@ uint16_t video_lspc_read(uint32_t a)
 
 void video_lspc_write(uint32_t a, uint16_t v)
 {
-    switch (a & 0xE) {
+    /* a long write (move.l) reaches the LSPC as two words; both come with the end of the instruction, but the
+       68000 puts the first word on the bus 4 cycles before the second: correct its timing once the second
+       arrives (only VRAM data and the timer load depend on the write time) */
+    static int last_reg = -1, last_pos, last_wlog = -1, last_line = -1;
+    int pos = ngl_line_pos(), reg = (int)(a & 0xE);
+    if (reg == last_reg + 2 && pos == last_pos && ng->vpos == last_line) {
+        if (last_reg == 0x2 && last_wlog >= 0) vram_retime(last_wlog, pos - 4);
+        if (last_reg == 0xA && (ng->lspc_mode & 0x20)) ng->timer_count -= 2;
+    }
+    last_reg = reg; last_pos = pos; last_wlog = -1; last_line = ng->vpos;
+    if (lspclog_wr) fprintf(lspclog_wr, "%d %d %x %04x\n", lspclog_vpos(), pos / 2, (unsigned)reg, v);
+    switch (reg) {
     case 0x0: ng->vram_addr = v; break;
     case 0x2:
         if (ng->vram_addr == watch_vram) {
@@ -113,6 +135,7 @@ void video_lspc_write(uint32_t a, uint16_t v)
                      m68k_get_reg(NULL, M68K_REG_PPC), (unsigned long long)ng->frame, ng->vpos,
                      bus_read32(sp), bus_read32(sp + 4), bus_read32(sp + 8), bus_read32(sp + 12));
         }
+        last_wlog = vram_log(ng->vram_addr, pos);
         ng->vram[ng->vram_addr] = v;
         ng->vram_addr = (uint16_t)((ng->vram_addr & 0x8000) | ((ng->vram_addr + ng->vram_mod) & 0x7FFF));
         break;
@@ -121,7 +144,10 @@ void video_lspc_write(uint32_t a, uint16_t v)
     case 0x8: ng->timer_reload = (ng->timer_reload & 0xFFFF) | (uint32_t)v << 16; break;
     case 0xA:
         ng->timer_reload = (ng->timer_reload & 0xFFFF0000u) | v;
-        if (ng->lspc_mode & 0x20) ng->timer_count = ng->timer_reload + 1;
+        if (ng->lspc_mode & 0x20) {     /* loaded 2 pixels after the write, see run_line_68k */
+            ng->timer_count = pos / 2 + 2 + (int64_t)ng->timer_reload + 1;
+            ngl_seg_request_break();
+        }
         break;
     case 0xC: /* IRQ acknowledge: bit 1 = raster timer, bit 2 = VBlank */
         if (v & 2) ng->irq_pending &= ~(1 << IRQ_TIMER);
@@ -223,33 +249,191 @@ static void collect_extra(void)
     for (int i = 0; i < n; i++) if (got[i].slot < MAX_SPRITES) extra[fill[got[i].slot]++] = got[i];
 }
 
-/* ---------- line renderer ----------------------------------------------- */
-void video_render_line(int vpos, uint32_t *fb)
+/* ---------- line renderer -----------------------------------------------
+ * The LSPC works on a sprite line in three steps (measured in a Verilator simulation of the MiSTer core's
+ * LSPC2, transcribed from the chip by Furrtek; tools/lspc_sim):
+ *   line D-2: parse - SCB3 (Y, size, sticky bit) of sprites 1, 2, ... in turn, from about pixel 1 of the line
+ *             (lines start where the line counter steps), 0.8 pixels per sprite, 1.6 for a sprite that goes
+ *             into the list of active sprites (up to 96);
+ *   line D-1: render - list entry k reads SCB2/SCB3/SCB4 at pixel 4k and its SCB1 tile at pixel 4k+6, and
+ *             draws into the line buffer (palette indexes);
+ *   line D:   output - the line buffer through the palette, with the FIX layer.
+ * The VRAM is read as it is at those moments: writes of the current line are logged with their pixel, and
+ * vram_at() undoes the ones that come later. All three steps run at the end of a line, so a write in line L
+ * reaches the parse of line L+2 or L+3 and the render of line L+1 or L+2, depending on its pixel.
+ *
+ * STUDIO widescreen: the line buffer is indexed by picture column (sprite X + margin, wrapping at 512: the left
+ * margin shows the X values just below 512). The parse takes more sprites per line when the picture is wider
+ * (hidden slots and HD picture slots don't count); collect_extra() runs before the parse of the first visible
+ * line, so the game module's slot settings hold for the whole frame. */
+#define LIST_MAX (MAX_PER_LINE * MAX_SCREEN_W / SCREEN_W)
+static uint16_t sprbuf[2][512];          /* palette index | $8000, 0 = empty; 512 wide because of overflow */
+static uint16_t sprslot[2][512];         /* STUDIO: the sprite slot of each pixel (HD pictures) */
+static uint16_t act_list[4][LIST_MAX + 1];   /* active sprites per line (by vpos & 3), 0-terminated */
+
+#define WLOG_MAX 1024
+static struct { uint16_t addr, old; int px; } wlog[WLOG_MAX];
+static int nwlog;
+static uint32_t wstamp[0x8800], wline = 1;   /* written in the current line if wstamp == wline */
+
+void video_log_irq(int px) { if (lspclog_wr) fprintf(lspclog_wr, "# irq %d %d\n", lspclog_vpos(), px); }
+
+/* palette writes of the current line: the palette is read while the line is shown, pixel x of the picture at
+   pixel 14 + x of the line (CHBL in the simulation: picture from pixel counter $10E to $0CD) */
+#define PLOG_MAX 1024
+static struct { uint16_t idx, old; uint8_t bank; int px; } plog[PLOG_MAX];
+static int nplog;
+static uint32_t pstamp[2][0x1000];
+
+void video_pal_log(int bank, int idx)
+{
+    if (nplog >= PLOG_MAX) return;
+    plog[nplog].idx = (uint16_t)idx; plog[nplog].bank = (uint8_t)bank; plog[nplog].old = ng->pal[bank][idx];
+    plog[nplog].px = ngl_line_pos() / 2;
+    nplog++;
+    pstamp[bank][idx] = wline;
+}
+
+static inline uint16_t pal_at(int bank, int idx, int px)
+{
+    uint16_t v = ng->pal[bank][idx];
+    if (pstamp[bank][idx] != wline) return v;
+    for (int i = nplog - 1; i >= 0; i--)
+        if (plog[i].idx == idx && plog[i].bank == bank && plog[i].px > px) v = plog[i].old;
+    return v;
+}
+
+void video_line_begin(void)
+{
+    {   /* palette writes running over the end of the previous line belong to this line (stamped below) */
+        int keep = 0;
+        for (int i = 0; i < nplog; i++) if (plog[i].px >= 384) { plog[keep] = plog[i]; plog[keep].px -= 384; keep++; }
+        nplog = keep;
+    }
+    /* writes that land after the end of the previous line (the last instruction ran over it) belong to
+       this line */
+    int keep = 0; wline++;
+    for (int i = 0; i < nwlog; i++)
+        if (wlog[i].px >= 384) { wlog[keep] = wlog[i]; wlog[keep].px -= 384; wstamp[wlog[keep].addr] = wline; keep++; }
+    nwlog = keep;
+    for (int i = 0; i < nplog; i++) pstamp[plog[i].bank][plog[i].idx] = wline;
+    if (lspclog_frame < 0 && !lspclog_prefix[0]) {
+        const char *e = getenv("NGL_LSPCLOG"); const char *c = e ? strrchr(e, ':') : NULL;
+        const char *c2 = c; if (c) { while (c2 > e && c2[-1] != ':') c2--; }
+        if (c && c2 > e && c2 - 1 > e && strchr(e, ':') != c) {   /* prefix:F:N */
+            snprintf(lspclog_prefix, sizeof lspclog_prefix, "%.*s", (int)(c2 - 1 - e), e);
+            lspclog_frame = atol(c2); lspclog_frames = atol(c + 1); if (lspclog_frames < 1) lspclog_frames = 1;
+        } else if (c) { snprintf(lspclog_prefix, sizeof lspclog_prefix, "%.*s", (int)(c - e), e); lspclog_frame = atol(c + 1); }
+        else lspclog_prefix[0] = 1;
+    }
+    if (ng->vpos == 0 && lspclog_frame >= 0 && (long)ng->frame == lspclog_frame && !lspclog_wr) {
+        char p[600]; FILE *f;
+        snprintf(p, sizeof p, "%s.vram", lspclog_prefix);
+        if ((f = fopen(p, "wb"))) { fwrite(ng->vram, 2, 0x8800, f); fclose(f); }
+        snprintf(p, sizeof p, "%s.lo", lspclog_prefix);
+        if ((f = fopen(p, "wb"))) { fwrite(ng->zoomy, 1, 0x10000, f); fclose(f); }
+        snprintf(p, sizeof p, "%s.wr", lspclog_prefix); lspclog_wr = fopen(p, "w");
+        snprintf(p, sizeof p, "%s.spr", lspclog_prefix); lspclog_spr = fopen(p, "w");
+        snprintf(p, sizeof p, "%s.pix", lspclog_prefix); lspclog_pix = fopen(p, "wb");
+        {   /* graphics for the simulation: sprite tiles with their plane order, FIX tiles (unbanked part) */
+            bool cart = ng->sys == SYS_AES && ng->crom;
+            snprintf(p, sizeof p, "%s.gfx", lspclog_prefix);
+            if ((f = fopen(p, "wb"))) {
+                uint32_t n = cart ? ng->crom_size : (uint32_t)sizeof ng->spr;
+                fwrite(spr_plane, sizeof spr_plane, 1, f); fwrite(&n, 4, 1, f);
+                fwrite(cart ? ng->crom : ng->spr, 1, n, f); fclose(f);
+            }
+            snprintf(p, sizeof p, "%s.fix", lspclog_prefix);
+            const uint8_t *bf = hle_board_fix();
+            if ((f = fopen(p, "wb"))) {
+                uint32_t n = bf ? 0x20000 : (ng->sys == SYS_AES && ng->fix_size > 0x20000 ? ng->fix_size : 0x20000);
+                fwrite(bf ? bf : ng->fix, 1, n, f); fclose(f);
+            }
+        }
+        if (lspclog_wr) fprintf(lspclog_wr, "regs %04x %04x %04x %04x %08x %02x\n", ng->vram_addr, ng->vram_mod, ng->lspc_mode, ng->anim_counter, ng->timer_reload, ng->anim_timer);
+    }
+    if (ng->vpos == 0 && lspclog_wr && (long)ng->frame == lspclog_frame + lspclog_frames) {
+        fclose(lspclog_wr); lspclog_wr = NULL;
+        if (lspclog_spr) fclose(lspclog_spr);
+        lspclog_spr = NULL;
+        if (lspclog_pix) fclose(lspclog_pix);
+        lspclog_pix = NULL;
+        lspclog_frame = -2;
+    }
+}
+
+/* the LSPC carries a CPU write out in its next CPU slot: fast VRAM (SCB2-4) at pixels 1 mod 4, slow VRAM
+   (SCB1, FIX) at pixels 0 mod 4 and at least one pixel later (measured in the simulation) */
+static int vram_land(uint16_t a, int pos)
+{
+    int px = pos / 2;
+    return a >= 0x8000 ? px + ((1 - px) & 3) : px + 1 + ((-(px + 1)) & 3);
+}
+
+static void vram_retime(int idx, int pos) { wlog[idx].px = vram_land(wlog[idx].addr, pos); }
+
+static int vram_log(uint16_t a, int pos)
+{
+    if (a >= 0x8800 || nwlog >= WLOG_MAX) return -1;
+    wlog[nwlog].addr = a; wlog[nwlog].old = ng->vram[a]; wlog[nwlog].px = vram_land(a, pos);
+    wstamp[a] = wline;
+    return nwlog++;
+}
+
+/* VRAM word as it was at pixel px of the current line */
+static inline uint16_t vram_at(uint16_t a, int px)
+{
+    if (wstamp[a] != wline) return ng->vram[a];
+    uint16_t v = ng->vram[a];
+    for (int i = nwlog - 1; i >= 0; i--)
+        if (wlog[i].addr == a && wlog[i].px > px) v = wlog[i].old;
+    return v;
+}
+
+/* parse for line vpos (runs at the end of line vpos-2) */
+static void parse_line(int vpos)
+{
+    uint16_t *list = act_list[vpos & 3];
+    int nact = 0, y = 0, rows = 0, t5 = 5;          /* t5: time in 1/5 pixel */
+    /* STUDIO: more sprites per line when wider (more background columns); a slot a widescreen module hid and the
+       HD picture's slots stay in the list (sticky chains need them) but don't count */
+    int counted = 0, max_per_line = MAX_PER_LINE * ngl_screen_w / SCREEN_W;
+    if (max_per_line > LIST_MAX) max_per_line = LIST_MAX;
+    for (int n = 1; n < MAX_SPRITES && counted < max_per_line && nact < LIST_MAX; n++) {
+        uint16_t scb3 = vram_at((uint16_t)(0x8200 + n), t5 / 5);
+        if (!(scb3 & 0x40)) { y = 0x200 - (scb3 >> 7); rows = scb3 & 0x3F; }
+        bool on = false;
+        if (rows) {
+            int sline = (vpos - y) & 0x1FF;
+            on = rows > 0x20 || sline < rows * 16;
+        }
+        if (on) {
+            list[nact++] = (uint16_t)n;
+            bool portrait = ngl_hd.active && n >= ngl_hd.slot0 && n <= ngl_hd.slot1;
+            if (!ngl_slot_hide[n] && !portrait) counted++;
+        }
+        t5 += on ? 8 : 4;
+    }
+    list[nact] = 0;
+}
+
+/* render the list of line vpos into the line buffer (runs at the end of line vpos-1) */
+static void render_sprites(int vpos)
 {
     const int W = ngl_screen_w, margin = (W - SCREEN_W) / 2;
-    const uint16_t *pal = ng->pal[ng->pal_bank];
-    uint32_t back = color_lut[pal[0xFFF]];
-    if (vpos == FIRST_VIS_LINE) collect_extra();
-    for (int x = 0; x < W; x++) fb[x] = back;
-    if (!ng->video_enable) return;
-    static uint16_t own[512];                 /* palette of the top sprite pixel, $FFFF none, $FFFE fix */
-    static uint8_t pidx[512];                 /* STUDIO: and its colour's index in that palette */
-    for (int x = 0; x < W; x++) { own[x] = 0xFFFF; pidx[x] = 0xFF; }
-
-    /* 16-bit line buffer with palette index (0 = empty), indexed by screen column, 512 wide because sprite X
-       wraps at 512: the left margin shows the X values just below 512 */
-    static uint16_t line[512], lslot[512];  /* lslot: the sprite slot of each pixel (HD pictures) */
-    memset(line, 0, sizeof line);
+    uint16_t *line = sprbuf[vpos & 1], *lslot = sprslot[vpos & 1];
+    memset(line, 0, sizeof sprbuf[0]);
+    const uint16_t *list = act_list[vpos & 3];
 
     if (!ng->spr_disable) {
         const uint16_t *vram = ng->vram;
         int y = 0, rows = 0, zoom_y = 0xFF, x = 0, zoom_x = 0xF;
-        int drawn = 0, max_per_line = MAX_PER_LINE * W / SCREEN_W;   /* more background columns when wider */
         uint8_t anim = ng->anim_counter;
         uint32_t crom_tiles = ng->crom_size / 128, crom_mask = 1;
         while (crom_mask < crom_tiles) crom_mask <<= 1;
         crom_mask--;
         bool anim_off = ng->lspc_mode & 0x08;
+        (void)vram;
         /* STUDIO: HD picture: sprites behind it go to tline, the original picture's shape to pline; once its
            slots are done, tline joins the line except where the original picture was opaque */
         static uint16_t tline[512], tslot[512];
@@ -261,9 +445,11 @@ void video_render_line(int vpos, uint32_t *fb)
         if (ngl_hd.active) memset(pline, 0, sizeof pline);
 #define HD_MERGE() do { for (int i_ = 0; i_ < 512; i_++) if (tline[i_] && !pline[i_]) { line[i_] = tline[i_]; lslot[i_] = tslot[i_]; } merged = true; } while (0)
 
-        for (int n = 1; n < MAX_SPRITES && drawn < max_per_line; n++) {
+        for (int k = 0; k < LIST_MAX && list[k]; k++) {
+            int n = list[k], ta = 4 * k, tt = 4 * k + 6;
             if (!merged && n > ngl_hd.slot1) HD_MERGE();
-            uint16_t scb2 = vram[0x8000 + n], scb3 = vram[0x8200 + n], scb4 = vram[0x8400 + n];
+            uint16_t scb2 = vram_at((uint16_t)(0x8000 + n), ta), scb3 = vram_at((uint16_t)(0x8200 + n), ta),
+                     scb4 = vram_at((uint16_t)(0x8400 + n), ta);
             if (scb3 & 0x40) {
                 x = (x + zoom_x + 1) & 0x1FF;
                 zoom_x = (scb2 >> 8) & 0xF;
@@ -274,8 +460,8 @@ void video_render_line(int vpos, uint32_t *fb)
                 x = scb4 >> 7;
                 zoom_x = (scb2 >> 8) & 0xF;
             }
-            if (rows == 0) continue;
-
+            /* the parse decided that the sprite is on this line: the render does not check the size again
+               (a size changed in between does not drop it, measured in the simulation) */
             int sline = (vpos - y) & 0x1FF;
             int zline = sline & 0xFF;
             bool invert = sline & 0x100;
@@ -286,12 +472,10 @@ void video_render_line(int vpos, uint32_t *fb)
                 zline %= period;
                 if (zline > zoom_y) { zline = period - 1 - zline; invert = !invert; }
             } else {
-                if (sline >= rows * 16) continue;
                 if (invert) zline ^= 0xFF;
             }
-            if (ngl_slot_hide[n]) continue;          /* a widescreen module hid it (counts as not drawn) */
+            if (ngl_slot_hide[n]) continue;          /* STUDIO: a widescreen module hid it (not counted by the parse) */
             const bool portrait = ngl_hd.active && n >= ngl_hd.slot0 && n <= ngl_hd.slot1;
-            if (!portrait) drawn++;
             uint16_t *dline = line, *dslot = lslot;  /* where this sprite's pixels go */
             if (hdsplit && !portrait && n >= ngl_hd.cover0 && n < ngl_hd.slot0) { dline = tline; dslot = tslot; }
             uint8_t zy = ng->zoomy[zoom_y << 8 | zline];
@@ -299,8 +483,8 @@ void video_render_line(int vpos, uint32_t *fb)
             if (invert) { tile_row ^= 0x1F; pix_row ^= 0xF; }
             tile_row &= 0x1F;
 
-            uint16_t lo = vram[n * 64 + tile_row * 2];
-            uint16_t attr = vram[n * 64 + tile_row * 2 + 1];
+            uint16_t lo = vram_at((uint16_t)(n * 64 + tile_row * 2), tt);
+            uint16_t attr = vram_at((uint16_t)(n * 64 + tile_row * 2 + 1), tt);
             uint32_t tile = lo | (uint32_t)(attr & 0xF0) << 12;
             if (tile >= ngl_hide_tile_lo && tile < ngl_hide_tile_hi) continue;   /* STUDIO: left out */
             if (ngl_slot_rowmask[n] >> tile_row & 1) continue;
@@ -308,6 +492,7 @@ void video_render_line(int vpos, uint32_t *fb)
                 if (attr & 0x08) tile = (tile & ~7u) | (anim & 7);
                 else if (attr & 0x04) tile = (tile & ~3u) | (anim & 3);
             }
+            if (lspclog_spr && (long)ng->frame == lspclog_frame + lspclog_frames - 1) fprintf(lspclog_spr, "%d %d %d %05x %d %d\n", vpos, k, n, (unsigned)tile, pix_row ^ ((attr & 2) ? 0xF : 0), x);
             const uint8_t *td;
             if (ng->sys == SYS_AES) {     /* cartridge: C-ROM; tile number masked like the address decoding */
                 if (tile >= crom_tiles) { tile &= crom_mask; if (tile >= crom_tiles) continue; }
@@ -327,22 +512,22 @@ void video_render_line(int vpos, uint32_t *fb)
                 if (cp && cp->art) {             /* margin art, drawn through palette RAM so it fades along */
                     const uint8_t *a = cp->art + (sline & 0x1FF) * 16;
                     uint16_t ab = (uint16_t)((cp->pal & 0xFF) << 4);
-                    for (int k = 0; k < 16; k++, ox++) if (a[k]) {
+                    for (int i = 0; i < 16; i++, ox++) if (a[i]) {
                         if (portrait) { pline[ox & 0x1FF] = 1; continue; }
-                        dline[ox & 0x1FF] = (uint16_t)(ab | a[k]) | 0x8000; dslot[ox & 0x1FF] = (uint16_t)n;
+                        dline[ox & 0x1FF] = (uint16_t)(ab | a[i]) | 0x8000; dslot[ox & 0x1FF] = (uint16_t)n;
                     }
                     continue;
                 }
                 if (cp && cp->colour == 0xFF) {    /* STUDIO: the tile's main colour across the 16 pixels */
                     int count[16] = { 0 }, dom = 0;
-                    for (int yy = 0; yy < 16; yy++) for (int k = 0; k < 16; k++) count[spr_pixel(td, k, yy)]++;   /* (the tile's: no streaks) */
-                    for (int k = 1; k < 16; k++) if (count[k] > count[dom] || !dom) dom = count[k] ? k : dom;
-                    if (dom) for (int k = 0; k < 16; k++, ox++) { dline[ox & 0x1FF] = (uint16_t)(pbase | dom) | 0x8000; dslot[ox & 0x1FF] = (uint16_t)n; }
+                    for (int yy = 0; yy < 16; yy++) for (int i = 0; i < 16; i++) count[spr_pixel(td, i, yy)]++;   /* (the tile's: no streaks) */
+                    for (int i = 1; i < 16; i++) if (count[i] > count[dom] || !dom) dom = count[i] ? i : dom;
+                    if (dom) for (int i = 0; i < 16; i++, ox++) { dline[ox & 0x1FF] = (uint16_t)(pbase | dom) | 0x8000; dslot[ox & 0x1FF] = (uint16_t)n; }
                     continue;
                 }
-                for (int k = 0; k < 16; k++) {
-                    int sx = hflip ? 15 - k : k;
-                    if (!hzoom_mask[zoom_x][k]) continue;
+                for (int i = 0; i < 16; i++) {
+                    int sx = hflip ? 15 - i : i;
+                    if (!hzoom_mask[zoom_x][i]) continue;
                     int c = spr_pixel(td, sx, pix_row);
                     if (c && cp && cp->colour) c = cp->colour;
                     if (c && portrait) pline[ox & 0x1FF] = 1;
@@ -367,8 +552,37 @@ void video_render_line(int vpos, uint32_t *fb)
                 if (Lp < ngl_hd.by0) ngl_hd.by0 = Lp;
             }
         }
-        for (int i = 0; i < W; i++)
-            if (line[i]) { fb[i] = color_lut[pal[line[i] & 0xFFF]]; own[i] = (uint16_t)((line[i] & 0xFFF) >> 4); pidx[i] = (uint8_t)(line[i] & 15); }
+    }
+}
+
+/* end of line vpos: output it, render line vpos+1, parse line vpos+2 */
+void video_line_end(int vpos, uint32_t *framebuf)
+{
+    if (vpos >= FIRST_VIS_LINE && vpos < FIRST_VIS_LINE + SCREEN_H)
+        video_render_line(vpos, &framebuf[(vpos - FIRST_VIS_LINE) * ngl_screen_w]);
+    int r = (vpos + 1) % LINES_PER_FRAME, p = (vpos + 2) % LINES_PER_FRAME;
+    if (r >= FIRST_VIS_LINE && r < FIRST_VIS_LINE + SCREEN_H) render_sprites(r);
+    if (p == FIRST_VIS_LINE) collect_extra();   /* STUDIO: the game module's settings for this frame */
+    if (p >= FIRST_VIS_LINE && p < FIRST_VIS_LINE + SCREEN_H) parse_line(p);
+}
+
+void video_render_line(int vpos, uint32_t *fb)
+{
+    const int W = ngl_screen_w, margin = (W - SCREEN_W) / 2;
+    const uint16_t *pal = ng->pal[ng->pal_bank];
+    uint32_t back = color_lut[pal[0xFFF]];
+    for (int x = 0; x < W; x++) fb[x] = back;
+    if (!ng->video_enable) return;
+
+    /* palette indexes first; colours at the end, at each pixel's time if the palette changed in this line */
+    static uint16_t pix[MAX_SCREEN_W];
+    static uint16_t own[MAX_SCREEN_W];        /* STUDIO: palette of the top pixel, $FFFF none, $FFFE fix */
+    static uint8_t pidx[MAX_SCREEN_W];        /* STUDIO: and its colour's index in that palette */
+    const uint16_t *line = sprbuf[vpos & 1], *lslot = sprslot[vpos & 1];
+    for (int i = 0; i < W; i++) {
+        pix[i] = line[i] ? (line[i] & 0xFFF) : 0xFFF;
+        own[i] = line[i] ? (uint16_t)((line[i] & 0xFFF) >> 4) : 0xFFFF;
+        pidx[i] = line[i] ? (uint8_t)(line[i] & 15) : 0xFF;
     }
 
     if (!ng->fix_disable) {
@@ -388,51 +602,64 @@ void video_render_line(int vpos, uint32_t *fb)
             }
         }
         uint32_t fmask = (ng->sys == SYS_AES && ng->fix_size ? ng->fix_size : 0x20000) - 1;
-        uint32_t *fr = fb + margin;           /* the fix layer covers only the hardware width */
-        /* games blank columns 0 and 39, which CRTs hid in the overscan; with margins they would be bars down the
-           picture. A solid row at either edge (a band, not text) carries on through the margin instead. */
+        const uint8_t *bf = hle_board_fix();   /* the BIOS's FIX ROM (its US screen) */
+        /* STUDIO: the fix layer covers only the hardware width. Games blank columns 0 and 39, which CRTs hid in
+           the overscan; with margins they would be bars down the picture. A solid row at either edge (a band, not
+           text) carries on through the margin instead. */
         int first = margin > 0 ? 1 : 0, last = margin > 0 ? 39 : 40;
-        for (int col = first; col < last; col++) {
-            uint16_t e = ng->vram[0x7000 + col * 32 + row];
+        /* the LSPC reads the map entry of column col during the line, for the left 4 pixels at line pixel
+           9 + 8 col and again for the right 4 at 13 + 8 col (simulation: FIX map latch before each S-ROM fetch) */
+        for (int half = 0; half < 320 / 4; half++) {
+            int col = half >> 1;
+            if (col < first || col >= last) continue;
+            uint16_t e = vram_at((uint16_t)(0x7000 + col * 32 + row), 9 + 4 * half);
             uint32_t code = e & 0xFFF;
             if (banked) {
                 if (cart_fix_banktype == 1) code += 0x1000 * (gbank[(row - 2) & 31] ^ 3);
+                else if (cart_fix_banktype == 3) code += 0x3000;   /* no banking: the default bank */
                 else code += 0x1000 * (((ng->vram[0x7500 + ((row - 1) & 31) + 32 * (col / 6)] >> (5 - (col % 6)) * 2) & 3) ^ 3);
             }
-            const uint8_t *td = &ng->fix[(code * 32) & fmask];
-            const uint16_t *pp = &pal[(e >> 12) << 4];
-            bool solid = true;
-            /* spread rows (e.g. the credits): the left half goes to the left edge, the right half to the right */
+            const uint8_t *td = bf ? &bf[((e & 0xFFF) * 32) & 0x1FFFF] : &ng->fix[(code * 32) & fmask];
+            uint16_t pb = (uint16_t)((e >> 12) << 4);
+            /* STUDIO: spread rows (e.g. the credits): the left half goes to the left edge, the right half to the right */
             bool spread = margin > 0 && (ngl_fix_spread >> row & 1);
-            int cx = col * 8 + (spread ? (col < 20 ? -margin : margin) : 0);
-            for (int k = 0; k < 8; k++) {
+            int cx = margin + col * 8 + (spread ? (col < 20 ? -margin : margin) : 0);
+            for (int k = (half & 1) * 4; k < (half & 1) * 4 + 4; k++) {
                 int c = fix_pixel(td, k, py);
-                if (c) { fr[cx + k] = color_lut[pp[c]]; if (cx + k + margin >= 0 && cx + k + margin < W) own[cx + k + margin] = 0xFFFE; }
-                else solid = false;
+                if (c) { pix[cx + k] = (uint16_t)(pb | c); own[cx + k] = 0xFFFE; }
             }
-            if (margin > 0 && solid && !spread && (col == first || col == last - 1)) {
-                /* a band only: the next column in shows the same pixels on this line (a diagonal stroke ending at
-                   the edge, as the win screen's slash, would otherwise be smeared across the margin) */
-                int nc = col == first ? col + 1 : col - 1;
-                uint16_t ne = ng->vram[0x7000 + nc * 32 + row];
-                uint32_t ncode = ne & 0xFFF;
-                if (banked) {
-                    if (cart_fix_banktype == 1) ncode += 0x1000 * (gbank[(row - 2) & 31] ^ 3);
-                    else ncode += 0x1000 * (((ng->vram[0x7500 + ((row - 1) & 31) + 32 * (nc / 6)] >> (5 - (nc % 6)) * 2) & 3) ^ 3);
-                }
-                const uint8_t *ntd = &ng->fix[(ncode * 32) & fmask];
-                const uint16_t *npp = &pal[(ne >> 12) << 4];
-                bool band = true;
-                for (int k = 0; k < 8 && band; k++) band = npp[fix_pixel(ntd, k, py)] == pp[fix_pixel(td, k, py)] && fix_pixel(ntd, k, py);
-                if (!band) continue;
-                int from = col == first ? -margin : (col + 1) * 8, to = col == first ? col * 8 : SCREEN_W + margin;
-                for (int xx = from; xx < to; xx++) fr[xx] = color_lut[pp[fix_pixel(td, xx & 7, py)]];
+            /* STUDIO: a band at the edge column (checked once the column's right half is in): the next column in
+               shows the same pixels on this line (a diagonal stroke ending at the edge, as the win screen's slash,
+               would otherwise be smeared across the margin) */
+            if (!(half & 1) || margin <= 0 || spread || (col != first && col != last - 1)) continue;
+            bool solid = true;
+            for (int k = 0; k < 8 && solid; k++) solid = fix_pixel(td, k, py) != 0;
+            if (!solid) continue;
+            int nc = col == first ? col + 1 : col - 1;
+            uint16_t ne = ng->vram[0x7000 + nc * 32 + row];
+            uint32_t ncode = ne & 0xFFF;
+            if (banked) {
+                if (cart_fix_banktype == 1) ncode += 0x1000 * (gbank[(row - 2) & 31] ^ 3);
+                else if (cart_fix_banktype == 3) ncode += 0x3000;
+                else ncode += 0x1000 * (((ng->vram[0x7500 + ((row - 1) & 31) + 32 * (nc / 6)] >> (5 - (nc % 6)) * 2) & 3) ^ 3);
             }
+            const uint8_t *ntd = bf ? &bf[((ne & 0xFFF) * 32) & 0x1FFFF] : &ng->fix[(ncode * 32) & fmask];
+            const uint16_t *pp = &pal[pb], *npp = &pal[(ne >> 12) << 4];
+            bool band = true;
+            for (int k = 0; k < 8 && band; k++) band = fix_pixel(ntd, k, py) && npp[fix_pixel(ntd, k, py)] == pp[fix_pixel(td, k, py)];
+            if (!band) continue;
+            int from = col == first ? 0 : margin + (col + 1) * 8, to = col == first ? margin + col * 8 : W;
+            for (int xx = from; xx < to; xx++) pix[xx] = (uint16_t)(pb | fix_pixel(td, (xx - margin) & 7, py));
         }
     }
 
+    if (lspclog_pix && (long)ng->frame == lspclog_frame + lspclog_frames - 1) { int16_t v = (int16_t)vpos; fwrite(&v, 2, 1, lspclog_pix); fwrite(pix + margin, 2, SCREEN_W, lspclog_pix); }
+    /* picture column x is line pixel 14 + (x - margin): the margins are read just before and after the picture */
+    if (nplog) for (int x = 0; x < W; x++) fb[x] = color_lut[pal_at(ng->pal_bank, pix[x], 14 + x - margin)];
+    else for (int x = 0; x < W; x++) fb[x] = color_lut[pal[pix[x]]];
+
     int L = vpos - FIRST_VIS_LINE;
-    /* HD picture: mark what lies above it (the fix layer, sprites after its slots) */
+    /* STUDIO: HD picture: mark what lies above it (the fix layer, sprites after its slots) */
     if (ngl_hd.active && L >= ngl_hd.y && L < ngl_hd.y + ngl_hd.h && L >= 0 && L < SCREEN_H)
         for (int x = 0; x < W; x++)            /* the whole width: the HD image may reach past its rectangle */
             ngl_hd_mask[L * W + x] = own[x] == 0xFFFE || (own[x] < 0x100 && lslot[x] > ngl_hd.slot1);

@@ -1,17 +1,14 @@
 # Neo Geo Launcher
 
-Play Neo Geo games – Neo Geo CD discs and AES/MVS cartridges – on Linux and Windows as **native code**. The
-launcher translates each game's 68000 program into C once, compiles it and from then on runs it directly on
-your CPU (static recompilation). Around that it offers a gamepad-driven library, CRT shaders, save states and
-remappable controls for two players.
+Play Neo Geo games on Linux and Windows. The launcher recompiles the games' 68000 code to run natively on
+your CPU.
 
-**No game data is included.** There is no game code, no BIOS and nothing derived from ROMs in this project.
-Programs, graphics and sound are read at run time from your own disc images and cartridge sets, and
-everything generated from them (translated code, caches) stays on your computer.
+Use your own disc images or cartridge sets. Game data and BIOS files aren't included. Translated code and
+caches stay on your computer.
 
 ![Library](docs/screenshots/library.png)
 
-**[Manual](docs/MANUAL.md)** – menus and where each option is, controls, command line, adding games to Steam.
+[Manual](docs/MANUAL.md) · [Changelog](CHANGELOG.md)
 
 > **This fork** ([takagen99/ng-launcher](https://github.com/takagen99/ng-launcher)) builds on
 > [vornoff/neogeo-launcher](https://github.com/vornoff/neogeo-launcher) and adds a **widescreen treatment for
@@ -20,29 +17,18 @@ everything generated from them (translated code, caches) stays on your computer.
 
 ## Supported systems
 
-| System | Games | How they play |
+| System | Formats | Notes |
 |---|---|---|
-| **AES** – home console | cartridge sets (ZIP) | home mode, the default for cartridges: options menus, no coins |
-| **MVS** – arcade board | the same cartridge sets | arcade mode: coins and credits (or free play), attract mode, title countdown, high scores kept |
-| **Neo Geo CD** | disc images (CHD, CUE/BIN) | with the CD system's loading, CD audio and memory card |
-
-AES or MVS is chosen globally or per game (see [Home and arcade mode](#home-and-arcade-mode)).
+| **AES / MVS** | MAME/FBNeo ZIP sets and `.neo` files | [Home or arcade mode](#home-and-arcade-mode) |
+| **Neo Geo CD** | CHD and CUE/BIN disc images | CD audio and memory card |
 
 ## Features
 
-- **Native game code** – each game is translated once in the background and then runs as compiled code; no
-  BIOS file needed
-- **Neo Geo CD and cartridges** – CHD/CUE disc images and MAME/FBNeo ZIP sets
-- **Library** – gamepad-driven, with filters (favourites, recently played, CD, AES/MVS), play time per game
-- **CRT shaders** – RetroArch slang presets through librashader, crt-guest-advanced and crt-royale bundled,
-  your own presets possible; globally or per game
-- **Save states** – 10 slots per game
-- **Frame rate** – the console's original 59.60 Hz for VRR screens (FreeSync/G-Sync), or 60 Hz with vsync
-  for tear-free play on any monitor
-- **Two players** – remappable keys and gamepad buttons, button combinations (A+B, C+D, …)
-- **Home or arcade mode** – cartridges run as on the AES home console or as on an MVS arcade board (coins,
-  credits, attract mode, title screen, high scores kept); globally or per game
-- **Per-game settings** – region (Japan/USA/Europe), system and the game's own soft DIP switches
+- Gamepad-driven library with filters and play time per game.
+- Global or per-game controls, including A+B+C+D on one key or button, and 10 save slots per game.
+- CRT shaders, 304- or 320-pixel picture width before shaders, and a fullscreen integer scale limit.
+- Original timing for VRR displays (59.60 Hz in home mode, 59.19 Hz in arcade mode), or 60 Hz with vsync.
+- Per-game region and soft DIP settings.
 
 ![In-game menu](docs/screenshots/ingame-menu.png)
 ![Display settings](docs/screenshots/display-menu.png)
@@ -95,7 +81,8 @@ samples and music (with MP3 replacement), and edits saved as small mods applied 
 ## Installation
 
 Download the latest version from the [releases](../../releases). On first start, add your ROM folders in the
-library's settings (*Start → Settings → Add folder*).
+library's settings (*Start → Settings → Add folder*). The browser starts next to the launcher. On Windows,
+use its drive list to browse another drive.
 
 ### Windows
 
@@ -105,14 +92,7 @@ Windows 10 or 11, 64-bit, with a graphics driver for OpenGL 3.3.
 2. Start `neogeo-launcher.exe`. Windows SmartScreen may warn about an unknown publisher: choose *More info →
    Run anyway*.
 
-Nothing else is needed: Python and the C compiler for the translation come with the package. The launcher
-installs nothing and writes only into its own folder – settings, save states and translated games are kept
-in `user\`. To remove it, delete the folder.
-
-**Updating:** unpack the new version over the old one (same place, replace the files). The `user\` folder
-with your settings, save states and translated games is kept, and the new version takes it over. If games
-should still not show as *native* afterwards, delete `user\cache` – settings and save states stay, the
-translations are made again the next time you play.
+Python and the C compiler come with the package. Settings, saves and translations live in its `user\` folder.
 
 ### Linux
 
@@ -130,63 +110,56 @@ up translating a game again):
 | Debian / Ubuntu | `sudo apt install python3 gcc libc6-dev` | `sudo apt install libfuse2` (Ubuntu 24.04: `libfuse2t64`) |
 | Arch | `sudo pacman -S --needed python gcc` | `sudo pacman -S --needed fuse2` |
 
-Settings are kept in `~/.config/neogeo-launcher`, save states in `~/.local/share/neogeo-launcher`, translated
-games in `~/.cache/neogeo-launcher`.
+### Updates
 
-**Updating:** replace the AppImage with the new one; settings, save states and translations are kept. If games
-should still not show as *native* afterwards, delete `~/.cache/neogeo-launcher` – the translations are made
-again the next time you play.
+Use *Main menu → Updates*. For a manual update, replace the AppImage or unpack the new Windows ZIP over
+the old one. Your settings and saves stay in place. See the [manual](docs/MANUAL.md#files-and-folders)
+for storage paths.
 
 ## How a game becomes native
 
-Every game is translated **once**; nothing has to be done by hand:
+On first launch, you can play in the interpreter while the launcher translates the game's 68000 code to C
+and compiles it. Later sessions use the compiled code. If the game reaches a routine the translator hasn't
+seen, the interpreter runs it and the launcher can add it to the compiled version after you quit. The
+launcher still emulates the Neo Geo video and sound chips.
 
-1. **First start:** the game plays right away in the built-in interpreter. At the same time the translation
-   starts in the background; it takes about a minute on Windows and a few minutes on Linux.
-2. **Every later start:** the game runs as native code. The library shows its status: *native*,
-   *translating* or *interpreter*.
-3. **While you play:** if the game reaches code the translation did not know yet (for example a routine first
-   used in a later level), that part runs in the interpreter for the moment; the launcher remembers it and
-   adds it to the translation after the session.
+To compile ahead of time, choose *Translate all games* in the main menu or *Translate now* for one game.
+*Retranslate* rebuilds an existing translation, and *Play in interpreter* skips it for the current session.
+If a build fails, the game still plays and *Game Options → Error* shows the compiler or linker error.
 
-*Translate all games* in the main menu translates the whole library in advance, one game after the other.
-A game's options offer *Retranslate* and *Play in interpreter*. If a translation fails, the game is marked
-*failed* and its options show why; it keeps playing in the interpreter (see [Known issues](#known-issues)).
+BIOS files are optional. The launcher reads data from them, such as the cartridge BIOS logo, without running
+BIOS code. CD games look for these files beside the disc image.
+See the [manual](docs/MANUAL.md#bios-file-optional) for filenames and search locations.
 
 ## Home and arcade mode
 
-Cartridge games start in **home mode** by default, as on the AES console. In **arcade mode** they behave as on
-an MVS arcade board: the attract mode says *insert coin*, a coin brings up the title screen with its
-countdown, and continues cost credits. Some games differ between the two (difficulty, texts, endings,
-explanation screens). Choose the mode under *Settings → Cartridge system*, or per game under *Game settings →
-System*.
+Cartridges default to AES home mode. For the MVS attract loop and arcade credits, choose *Settings →
+Cartridge system* or set *Game Settings → System* for an individual game.
 
-- **Free play** is on by default: *Start* begins a game without coins. Switch it off under *Settings → Free play
-  (arcade)* to play with credits.
-- **Coins:** each player's *Coin* button (keyboard 5 and 6 by default, assignable under *Controls*). In arcade
-  mode *Select* inserts a coin as well, because an MVS has no select buttons. Coin slot 1 gives one credit per
-  coin, slot 2 two, as on a factory-new MVS.
-- **High scores and game data** that the game keeps in the board's backup memory are saved per game, next to
-  the memory card files.
-- The arcade mode runs at the MVS frame rate of 59.19 Hz (home mode: 59.60 Hz).
-- Not reproduced: the MVS BIOS menus (test mode, coin settings, clock) and its own *how to play* screen; games
-  that draw their own explanation screens show them.
+The library offers standard Kizuna Encounter and the four-player arcade version from the same ZIP or
+`.neo` file.
 
-For menu details, the command line and Steam see the **[manual](docs/MANUAL.md)**.
+Free play is on by default. To play with credits, turn it off under *Settings → Free play (arcade)*, then
+insert a coin with *Select* on a gamepad or the configured *Coin* key (5 and 6 by default). Arcade backup
+data, including high scores, is saved per game.
+
+## Your own shader presets
+
+CRT presets such as crt-guest-advanced, crt-royale and crt-aperture are included. To add your own, point
+*Settings → My presets folder* at a full RetroArch `shaders_slang` folder so the relative paths to the shader
+files still work. In a game, open *Display → Preset → My presets*. The launcher uses librashader to run
+`.slangp` presets on OpenGL, including presets you may already use with RetroArch's Vulkan driver. Large
+presets can take a moment to compile when selected.
 
 ## Known issues
 
-- **Windows: very deep launcher folders.** Translated games keep their files about 75 characters below the
-  launcher folder, and the bundled C compiler cannot use paths longer than 260 characters. A launcher folder
-  path longer than about 185 characters therefore makes translations fail. Use a short folder such as
-  `C:\Games\NeoGeoLauncher`.
-- **Windows: virus scanners.** A scanner may remove or block the game library that a translation builds on your
-  computer. The game then plays in the interpreter and is marked *failed*. Allow the launcher's folder in the
-  scanner and choose *Translate again*.
-- **Windows has had less testing than Linux.** This applies above all to graphics drivers, shaders, gamepads
-  and sound. Please report any problems you find.
-- **Arcade sticks and other controllers that SDL does not recognise** may not be detected as gamepads.
-- **Not supported:** Windows on ARM, 32-bit systems, macOS and Android.
+- **Windows: long paths.** The bundled compiler can fail if the launcher path exceeds about 185 characters.
+  Use a short folder such as `C:\Games\NeoGeoLauncher`.
+- **Windows: virus scanners.** A scanner may block or remove a compiled game library. Check the scanner's
+  history, then choose *Translate again*.
+- Some arcade sticks and other controllers may need an SDL gamepad mapping.
+- **macOS** builds from source. The contributor tested it on an Intel Mac.
+- **Not supported:** Windows on ARM, 32-bit systems and Android.
 
 ### Reporting a problem
 
@@ -199,26 +172,13 @@ Please open an issue and include:
 - if a translation failed, the game's `recomp\<id>\recomp.log` from the same folder
 - on Windows, the launcher folder's full path (you may replace your user name)
 
-## Interpreter, static recompilation and emulators
+## Accuracy
 
-All three run the same game program written for the Neo Geo's 68000 CPU; they differ in when and how that
-program is turned into something your computer can execute:
+The launcher checks recompiled code against the interpreter frame by frame. It models the 68000's
+instruction timing and cartridge wait states, so slowdown on the original hardware can still occur.
+Sprite and raster timing are checked against the MiSTer video-chip model.
 
-- **Emulator.** An emulator imitates the whole console while you play. Its CPU core reads the game's machine
-  code one instruction at a time, works out what the instruction means and carries it out – again and again,
-  millions of times per second, for as long as you play.
-- **Interpreter (in this launcher).** The built-in interpreter works the same way as an emulator's CPU core.
-  The launcher uses it only as a stand-in: until a game is translated, for code the translation does not
-  cover yet, and as the reference the translation is checked against.
-- **Static recompilation (this launcher).** The game program is translated *before* it runs: once, ahead of
-  time, into C, which a C compiler turns into a native library for your CPU. When you play, there is no
-  reading and decoding of 68000 instructions any more – the game is ordinary compiled code. The translation
-  behaves exactly like the original, down to every frame.
-
-What the launcher still reproduces in software is the hardware the game program talks to: the video chip
-with its sprites, the YM2610 sound chip, the Z80 running the game's own sound program, and CD audio. The
-console's system functions (loading, CD audio, memory card, settings) are built in, so no BIOS file is
-needed.
+Some games use timing to pick attract-mode scenes. Their demos can play out differently on original hardware.
 
 ## License
 
@@ -235,6 +195,7 @@ Third-party components keep their own licences:
 - [chips](https://github.com/floooh/chips) (Z80) – zlib
 - [ymfm](https://github.com/aaronsgiles/ymfm) (YM2610) – BSD-3-Clause
 - [libchdr](https://github.com/rtissera/libchdr) (CHD reader) – BSD-3-Clause
+- [miniz](https://github.com/richgel999/miniz) (ZIP reader, shipped with libchdr) – MIT
 - [Dear ImGui](https://github.com/ocornut/imgui) – MIT
 - [librashader](https://github.com/SnowflakePowered/librashader) (loaded at run time) – MPL-2.0
 - [SDL](https://github.com/libsdl-org/SDL) (window, input, sound) – zlib
@@ -244,3 +205,9 @@ Third-party components keep their own licences:
   others – separate files under their authors' licences, listed in `third_party/shaders/LICENSES.md`
 - Windows package only: [Python](https://www.python.org) embeddable package – PSF License;
   [TinyCC](https://repo.or.cz/tinycc.git) – LGPL-2.1 (all licence texts in the package's `licenses\` folder)
+
+<br>
+
+<p align="center">
+  <a href="https://www.buymeacoffee.com/vornoff"><img src="https://img.buymeacoffee.com/button-api/?text=Buy%20me%20a%20d%C3%B6ner&amp;emoji=%F0%9F%A5%99&amp;slug=vornoff&amp;button_colour=941F29&amp;font_colour=FFF3D6&amp;font_family=Cookie&amp;outline_colour=000000&amp;coffee_colour=ffffff" alt="Buy me a döner" /></a>
+</p>

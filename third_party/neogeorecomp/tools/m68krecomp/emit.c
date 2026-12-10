@@ -142,10 +142,13 @@ static int movem_count(uint16_t m) { int n = 0; while (m) { n += m & 1; m >>= 1;
 /* NGL: a taken exception costs exactly the exception cycles on the 68000; the instruction cycles (NG_INSN)
  * are taken back, as in Musashi (CYC_EXCEPTION - CYC_INSTRUCTION). ng_exception() itself counts 34. */
 static int exc_cycles(int vec) { return vec == 5 ? 38 : vec == 6 ? 40 : 34; }
+static const insn_t *cur_in;   /* NGL: instruction being emitted (wait states of its fetches) */
 static void emit_exception(FILE *o, int vec, unsigned ret, int cyc)
 {
     int adj = exc_cycles(vec) - 34 - cyc;
     if (adj) fprintf(o, "ng_cycles += %d; ", adj);
+    /* NGL: wait states: its extension words except the prefetched one; ng_exception counts the refill */
+    if (cur_in->len / 2 > 1) fprintf(o, "NGL_FW(%d, 0x%06Xu); ", cur_in->len / 2 - 1, cur_in->addr);
     fprintf(o, "ng_exception(%d, 0x%06Xu | ng_pc_hi); return; ", vec, ret);
 }
 
@@ -156,10 +159,17 @@ void rc_emit_insn(FILE *o, const rc_ctx_t *ctx, const insn_t *in) {
     int cyc = rc_base_cycles(in->opcode);
 
     fprintf(o, "{ NG_INSN(%d); ", cyc);
+    /* NGL: bus wait states of the instruction stream (as Musashi m68kcpu.c ngl_insn_waits, checked against
+       fx68k): a sequential instruction fetches as many words as it is long (fw, added at its end), a jump
+       fetches 2 words at the target (ngl_refill) */
+    cur_in = in;
+    int fw = in->len / 2;
+    char rf[64];
+    snprintf(rf, sizeof rf, "ngl_refill(0x%06Xu); ", in->target & 0xFFFFFF);
     switch (in->op) {
-    case OP_ILLEGAL: emit_exception(o, 4, in->addr, cyc); break;
-    case OP_LINEA: emit_exception(o, 10, in->addr, cyc); break;
-    case OP_LINEF: emit_exception(o, 11, in->addr, cyc); break;
+    case OP_ILLEGAL: emit_exception(o, 4, in->addr, cyc); fw = 0; break;
+    case OP_LINEA: emit_exception(o, 10, in->addr, cyc); fw = 0; break;
+    case OP_LINEF: emit_exception(o, 11, in->addr, cyc); fw = 0; break;
 
     case OP_MOVE:
         ea_read(o, &in->src, sz, "v", "as");
@@ -190,6 +200,7 @@ void rc_emit_insn(FILE *o, const rc_ctx_t *ctx, const insn_t *in) {
     case OP_CLR:
         fprintf(o, "CPU.n = 0; CPU.z = 1; CPU.v = 0; CPU.c = 0; ");
         ea_write(o, &in->dst, sz, "0", "ad");
+        if (is_mem(&in->dst)) fprintf(o, "ng_cycles += %d * NGL_WZD(ad); ", sz == 4 ? 2 : 1);   /* NGL: the 68000 reads first */
         break;
     case OP_EXT:
         if (sz == 2) fprintf(o, "uint16_t r = ng_logic16((uint16_t)SX8(CPU.d[%d])); ", in->dst.reg);
@@ -220,22 +231,28 @@ void rc_emit_insn(FILE *o, const rc_ctx_t *ctx, const insn_t *in) {
 
     case OP_MOVE_FROM_SR:
         ea_write(o, &in->dst, 2, "ng_get_sr()", "ad");
+        if (is_mem(&in->dst)) fprintf(o, "ng_cycles += NGL_WZD(ad); ");   /* NGL: the 68000 reads first */
         break;
+    /* NGL: SR/CCR writes fetch one word more (the prefetch is refilled) */
     case OP_MOVE_TO_CCR:
         ea_read(o, &in->src, 2, "v", "as");
         fprintf(o, "ng_set_ccr(v); ");
+        fw++;
         break;
     case OP_MOVE_TO_SR:
         ea_read(o, &in->src, 2, "v", "as");
-        fprintf(o, "ng_set_sr(v); ");
+        fprintf(o, "ng_set_sr(v); NGL_FW(%d, 0x%06Xu); ", fw + 1, in->addr); fw = 0;
         exit_to(o, next);          /* the mask may have dropped: let the dispatcher look */
         break;
-    case OP_ORI_CCR: fprintf(o, "ng_set_ccr(ng_get_ccr() | 0x%02Xu); ", in->src.value & 0x1F); break;
-    case OP_ANDI_CCR: fprintf(o, "ng_set_ccr(ng_get_ccr() & 0x%02Xu); ", in->src.value & 0xFF); break;
-    case OP_EORI_CCR: fprintf(o, "ng_set_ccr(ng_get_ccr() ^ 0x%02Xu); ", in->src.value & 0x1F); break;
-    case OP_ORI_SR: fprintf(o, "ng_set_sr((uint16_t)(ng_get_sr() | 0x%04Xu)); ", in->src.value); exit_to(o, next); break;
-    case OP_ANDI_SR: fprintf(o, "ng_set_sr((uint16_t)(ng_get_sr() & 0x%04Xu)); ", in->src.value); exit_to(o, next); break;
-    case OP_EORI_SR: fprintf(o, "ng_set_sr((uint16_t)(ng_get_sr() ^ 0x%04Xu)); ", in->src.value); exit_to(o, next); break;
+    case OP_ORI_CCR: fprintf(o, "ng_set_ccr(ng_get_ccr() | 0x%02Xu); ", in->src.value & 0x1F); fw++; break;
+    case OP_ANDI_CCR: fprintf(o, "ng_set_ccr(ng_get_ccr() & 0x%02Xu); ", in->src.value & 0xFF); fw++; break;
+    case OP_EORI_CCR: fprintf(o, "ng_set_ccr(ng_get_ccr() ^ 0x%02Xu); ", in->src.value & 0x1F); fw++; break;
+    case OP_ORI_SR: case OP_ANDI_SR: case OP_EORI_SR:
+        fprintf(o, "ng_set_sr((uint16_t)(ng_get_sr() %s 0x%04Xu)); NGL_FW(%d, 0x%06Xu); ",
+                in->op == OP_ORI_SR ? "|" : in->op == OP_ANDI_SR ? "&" : "^", in->src.value, fw + 1, in->addr);
+        fw = 0;
+        exit_to(o, next);
+        break;
 
     case OP_ADD: case OP_SUB: case OP_AND: case OP_OR:
         if (in->dst.mode == EA_DN) {          /* <ea>,Dn */
@@ -306,21 +323,30 @@ void rc_emit_insn(FILE *o, const rc_ctx_t *ctx, const insn_t *in) {
         ea_read(o, &in->dst, 1, "d", "ad");
         fprintf(o, "ng_logic8(d); ");
         ea_store(o, &in->dst, 1, "(uint8_t)(d | 0x80)", "ad");
+        if (is_mem(&in->dst)) fprintf(o, "ng_cycles -= NGL_WZD(ad); ");   /* NGL: one bus cycle (read-modify-write) */
         break;
     case OP_MULU: case OP_MULS:
         ea_read(o, &in->src, 2, "s", "as");
         fprintf(o, "CPU.d[%d] = ng_%s(s, (uint16_t)CPU.d[%d]); ng_cycles += ng_%s_cycles((uint16_t)s); ", in->dst.reg,
                 in->op == OP_MULU ? "mulu" : "muls", in->dst.reg, in->op == OP_MULU ? "mulu" : "muls");
         break;
-    case OP_DIVU: case OP_DIVS:
+    case OP_DIVU: case OP_DIVS: {
+        /* NGL: exact 68000 timing (base cycles 140/158 + EA in NG_INSN); the divide-by-zero trap keeps the
+           EA time (fx68k) */
+        int du = in->op == OP_DIVU, base = du ? 140 : 158;
         ea_read(o, &in->src, 2, "s", "as");
-        fprintf(o, "if (!ng_%s(s, &CPU.d[%d])) { ", in->op == OP_DIVU ? "divu" : "divs", in->dst.reg);
-        emit_exception(o, 5, next, cyc); fprintf(o, "} ");
+        fprintf(o, "uint32_t dd = CPU.d[%d]; if (!ng_%s(s, &CPU.d[%d])) { ", in->dst.reg, du ? "divu" : "divs", in->dst.reg);
+        emit_exception(o, 5, next, base); fprintf(o, "} ");
+        fprintf(o, "ng_cycles += ng_%s_cycles(dd, s) - %d; ", du ? "divu" : "divs", base);
         break;
+    }
     case OP_CHK:
+        /* NGL: the trap keeps the EA time and costs 38 instead of 40 cycles when the upper bound test fails
+           first (fx68k) */
         ea_read(o, &in->src, 2, "s", "as");
-        fprintf(o, "if (ng_chk(s, (uint16_t)CPU.d[%d])) { ", in->dst.reg);
-        emit_exception(o, 6, next, cyc); fprintf(o, "} ");
+        fprintf(o, "if (ng_chk(s, (uint16_t)CPU.d[%d])) { if (ng_chk_trap_fast(s, (uint16_t)CPU.d[%d])) ng_cycles -= 2; ",
+                in->dst.reg, in->dst.reg);
+        emit_exception(o, 6, next, 10); fprintf(o, "} ");
         break;
     case OP_ABCD: case OP_SBCD:
         ea_read(o, &in->src, 1, "s", "as");
@@ -359,6 +385,10 @@ void rc_emit_insn(FILE *o, const rc_ctx_t *ctx, const insn_t *in) {
         int s = in->dst.mode == EA_DN ? 4 : 1;
         ea_read(o, &in->dst, s, "d", "ad");
         fprintf(o, "CPU.z = !((d >> bit) & 1); ");
+        if (in->op != OP_BTST && in->dst.mode == EA_DN) {   /* NGL: 68000: 2 cycles less for bits 0-15 (fx68k) */
+            if (in->src.mode == EA_DN) fprintf(o, "if (bit < 16) ng_cycles -= 2; ");
+            else if ((in->src.value & 31u) < 16) fprintf(o, "ng_cycles -= 2; ");
+        }
         if (in->op != OP_BTST) {
             const char *f = in->op == OP_BCHG ? "d ^ (1u << bit)" : in->op == OP_BCLR ? "d & ~(1u << bit)" : "d | (1u << bit)";
             char val[64];
@@ -421,6 +451,7 @@ void rc_emit_insn(FILE *o, const rc_ctx_t *ctx, const insn_t *in) {
                     sz == 2 ? "SX16(ng_r16(a))" : "ng_r32(a)", sz);
         }
         if (in->src.mode == EA_POSTINC) fprintf(o, "CPU.a[%d] = a; ", in->src.reg);
+        if (in->reglist) fprintf(o, "ng_cycles += NGL_WZD(a); ");   /* NGL: the 68000 reads one word more */
         break;
     }
 
@@ -428,6 +459,7 @@ void rc_emit_insn(FILE *o, const rc_ctx_t *ctx, const insn_t *in) {
         char val[48];
         snprintf(val, sizeof(val), "(uint8_t)(%s ? 0xFF : 0x00)", k_cc[in->cond]);
         ea_write(o, &in->dst, 1, val, "ad");
+        if (is_mem(&in->dst)) fprintf(o, "ng_cycles += NGL_WZD(ad); ");   /* NGL: the 68000 reads first */
         if (in->dst.mode == EA_DN && in->cond > 1)   /* NGL: 68000 Scc Dn costs 6 instead of 4 cycles when
                                                         true (ST/SF have fixed table values 6/4) */
             fprintf(o, "if (%s) ng_cycles += 2; ", k_cc[in->cond]);
@@ -435,45 +467,49 @@ void rc_emit_insn(FILE *o, const rc_ctx_t *ctx, const insn_t *in) {
     }
 
     case OP_BRA:
+        fprintf(o, "%s", rf); fw = 0;
         branch(o, ctx, in, in->target);
         break;
     case OP_BCC:
-        fprintf(o, "if (%s) { ", k_cc[in->cond]);
+        fprintf(o, "if (%s) { %s", k_cc[in->cond], rf);
         branch(o, ctx, in, in->target);
         fprintf(o, "} ng_cycles += %d; ", (in->opcode & 0xFF) ? -2 : 2);
         break;
     case OP_DBCC:
         fprintf(o, "if (!%s) { uint16_t cnt = (uint16_t)(CPU.d[%d] - 1); ", k_cc[in->cond], in->dst.reg);
         write_dn(o, in->dst.reg, 2, "cnt");
-        fprintf(o, "if (cnt != 0xFFFF) { ng_cycles -= 2; ");
+        fprintf(o, "if (cnt != 0xFFFF) { ng_cycles -= 2; %s", rf);
         branch(o, ctx, in, in->target);
-        /* NGL: +2 only when the counter expired (14 cycles); condition true = 12 cycles (68000) */
-        fprintf(o, "} ng_cycles += 2; } ");
+        /* NGL: +2 only when the counter expired (14 cycles); condition true = 12 cycles (68000).
+           Wait states: expired = one discarded fetch at the target + 2 words */
+        fprintf(o, "} ng_cycles += 2; NGL_FW(1, 0x%06Xu); } ", in->target & 0xFFFFFF);
         break;
     case OP_BSR:
-        fprintf(o, "ng_push32(0x%06Xu | ng_pc_hi); ", next);
+        fprintf(o, "ng_push32(0x%06Xu | ng_pc_hi); %s", next, rf); fw = 0;
         exit_to(o, in->target);
         break;
-    case OP_JSR:
+    case OP_JSR: case OP_JMP:
         ea_addr(o, &in->src, 4, "t");
-        fprintf(o, "ng_push32(0x%06Xu | ng_pc_hi); CPU.pc = t; return; ", next);
-        break;
-    case OP_JMP:
-        ea_addr(o, &in->src, 4, "t");
+        fprintf(o, "ngl_refill(t); ");
+        if ((in->opcode & 0x3F) == 0x39) fprintf(o, "NGL_FW(1, 0x%06Xu); ", in->addr);   /* abs.L: its second word */
+        fw = 0;
+        if (in->op == OP_JSR) fprintf(o, "ng_push32(0x%06Xu | ng_pc_hi); ", next);
         fprintf(o, "CPU.pc = t; return; ");
         break;
-    case OP_RTS: fprintf(o, "CPU.pc = ng_pop32(); return; "); break;
-    case OP_RTR: fprintf(o, "ng_set_ccr(ng_pop16()); CPU.pc = ng_pop32(); return; "); break;
-    case OP_RTE: fprintf(o, "uint16_t sr = ng_pop16(); CPU.pc = ng_pop32(); ng_set_sr(sr); return; "); break;
-    case OP_TRAP: emit_exception(o, 32 + in->data, next, cyc); break;
+    case OP_RTS: fprintf(o, "CPU.pc = ng_pop32(); ngl_refill(CPU.pc); return; "); fw = 0; break;
+    case OP_RTR: fprintf(o, "ng_set_ccr(ng_pop16()); CPU.pc = ng_pop32(); ngl_refill(CPU.pc); return; "); fw = 0; break;
+    case OP_RTE: fprintf(o, "uint16_t sr = ng_pop16(); CPU.pc = ng_pop32(); ngl_refill(CPU.pc); ng_set_sr(sr); return; "); fw = 0; break;
+    case OP_TRAP: emit_exception(o, 32 + in->data, next, cyc); fw = 0; break;
     case OP_TRAPV: fprintf(o, "if (CPU.v) { "); emit_exception(o, 7, next, cyc); fprintf(o, "} "); break;
     case OP_STOP:
         fprintf(o, "ng_set_sr(0x%04Xu); CPU.stopped = 1; ", (unsigned)in->data & 0xFFFF);
+        fw = 0;                    /* no fetch until the interrupt */
         exit_to(o, next);
         break;
     case OP_RESET: fprintf(o, "ng_cycles += 128; "); break;
     case OP_NOP: break;
-    default: fprintf(o, "/* unhandled */ CPU.pc = 0x%06Xu | ng_pc_hi; return; ", in->addr); break;
+    default: fprintf(o, "/* unhandled */ CPU.pc = 0x%06Xu | ng_pc_hi; return; ", in->addr); fw = 0; break;
     }
+    if (fw) fprintf(o, "NGL_FW(%d, 0x%06Xu); ", fw, in->addr);
     fprintf(o, "}\n");
 }

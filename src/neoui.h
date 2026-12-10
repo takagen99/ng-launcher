@@ -6,7 +6,7 @@
  *   Up/Down select   Left/Right change a value   A/Enter open, choose or change   B/Backspace/Esc back
  *   On rows without a value to change, Right opens a page and Left goes back.
  *   LB/RB, PageUp/PageDown jump a page   X/Tab, Y/F2, Start: page-specific (on_key)
- * Held directions repeat. Rows are rebuilt from the current state every frame, so values are always live. */
+ * Held directions repeat. Rows are rebuilt from the current state when drawn. */
 #pragma once
 #include "imgui.h"
 #include <SDL.h>
@@ -17,7 +17,8 @@
 
 namespace neoui {
 
-enum Key { K_UP = 1, K_DOWN, K_LEFT, K_RIGHT, K_OK, K_BACK, K_PGUP, K_PGDN, K_X, K_Y, K_START };
+enum Key { K_UP = 1, K_DOWN, K_LEFT, K_RIGHT, K_OK, K_BACK, K_PGUP, K_PGDN, K_X, K_Y, K_START,
+           K_SELECT, K_LT, K_RT };
 enum RowKind { ROW_ACTION, ROW_CHOICE, ROW_NUMBER, ROW_PAGE, ROW_HEADER, ROW_INFO };
 
 struct Row {
@@ -37,7 +38,7 @@ struct Page {
     std::function<bool(int key, int sel)> on_key;   /* page-specific keys; true = handled */
     std::string help;                               /* button help; empty = default */
     std::function<std::string()> subtitle;          /* right side of the title line */
-    int sel = -1, top = 0;
+    int sel = -1, top = 0, visible = 1;
 };
 
 const ImU32 COL_WHITE = IM_COL32(255, 255, 255, 255), COL_YELLOW = IM_COL32(255, 214, 0, 255),
@@ -80,11 +81,12 @@ public:
     void capture(std::function<bool(const SDL_Event *)> f, Uint32 ms = 5000);
     bool capturing() const { return (bool)capture_; }
     int capture_seconds_left() const;
-    void draw(ImDrawList *dl, ImVec2 pos, ImVec2 size, const Style &style);
+    void draw(ImDrawList *dl, ImVec2 pos, ImVec2 size, const Style &style, Uint32 *redraw_in_ms = nullptr);
+    Uint32 revision() const { return revision_; }
     int selected() const { return pages.empty() ? -1 : pages.back().sel; }
 
 private:
-    struct PadState { bool up, down, left, right, a, b, x, y, lb, rb, start; };
+    struct PadState { bool up, down, left, right, a, b, x, y, lb, rb, start, select, lt, rt; };
     PadState prev_{};
     int rep_dir_ = 0;
     Uint32 rep_next_ = 0;
@@ -92,6 +94,7 @@ private:
     Uint32 capture_until_ = 0;
     std::string note_;
     Uint32 note_until_ = 0, note_since_ = 0;
+    Uint32 revision_ = 0;
     /* marquee: when the page or the selected row last changed */
     size_t seen_depth_ = 0;
     int seen_sel_ = -2;

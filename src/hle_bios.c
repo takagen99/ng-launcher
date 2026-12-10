@@ -12,6 +12,8 @@
 #include "recomp_rt.h"
 #include "savestate.h"
 #include "platform.h"
+#include "miniz.h"
+void ngl_mus_set_stopped(int s);
 #include <string.h>
 #include <ctype.h>
 #include <stdlib.h>
@@ -41,6 +43,10 @@
 #define BIOS_CRDNGH       0x10FDCE   /* NGH number of the game */
 #define BIOS_CRDFILE      0x10FDD0   /* sub-number (byte, 0-15) or bit mask after "search" */
 #define BIOS_STATCURNT_RAW 0x10FEDC
+#define BIOS_STATCHANGE_RAW 0x10FEDD
+#define BIOS_4P_REQUESTED  0x10FEF8   /* cartridge: active-low hard DIP 2 sampled on boot */
+#define BIOS_4P_MODE       0x10FEFA
+#define BIOS_4P_PLUGGED    0x10FEFB
 #define BIOS_CREDIT_DEC   0x10FDB0   /* MVS: credits a game asks for, P1-P4 (BCD) */
 #define BIOS_COMP_TIMER   0x10FDDA   /* MVS: game start compulsion, seconds (BCD) and frames */
 #define BIOS_TITLE_SHOWN  0x10FEC5   /* MVS: the demo already ended for credits ($BC5), no second switch */
@@ -54,6 +60,7 @@
 #define GAME_PLAYER_START 0x128
 #define GAME_DEMO_END     0x12E
 #define GAME_COIN_SOUND   0x134
+#define GAME_EYECATCH     0x114   /* header byte: 0 the BIOS shows the eye-catcher, 1 the game, 2 none */
 /* return addresses in the BIOS area for game routines the HLE calls (handled in hle_instr_hook) */
 #define HLE_RET_PLAYER_START 0xC0FF00
 #define HLE_RET_DEMO_END     0xC0FF06
@@ -329,18 +336,47 @@ static void vram_fill(uint16_t addr, uint16_t val, int count)
     for (int i = 0; i < count; i++) bus_write16(0x3C0002, val);
 }
 
-static void fix_clear(void)          /* $C004C2 */
+/* $C004C2: FIX layer clear. CD BIOS (neocd_z $C0923C) from $701E; cartridge BIOS (AES neo-epo $C169A0, MVS
+   sp-s2 $C1835E, identical) from $7020: $FF in $7020-$74DF, $20 in $74E0-$74FF and $7000-$701F (columns 0 and
+   39), leaving d0.w = $0020, d1.w = $FFFF, a0 = $3C0002. */
+static void fix_clear(void)
 {
+    if (ng->sys == SYS_AES) {
+        vram_fill(0x7020, 0x00FF, 0x4C0);
+        for (int i = 0; i < 0x20; i++) bus_write16(0x3C0002, 0x0020);
+        vram_fill(0x7000, 0x0020, 0x20);
+        m68k_set_reg(M68K_REG_D0, (m68k_get_reg(NULL, M68K_REG_D0) & 0xFFFF0000u) | 0x0020);
+        m68k_set_reg(M68K_REG_D1, m68k_get_reg(NULL, M68K_REG_D1) | 0xFFFF);
+        m68k_set_reg(M68K_REG_A0, 0x3C0002);
+        return;
+    }
     vram_fill(0x701E, 0x00FF, 0x4C0);
     for (int i = 0; i < 0x20; i++) bus_write16(0x3C0002, 0x0020);
     vram_fill(0x6FFE, 0x0020, 0x20);
 }
 
-static void lsp_1st(void)            /* $C004C8: all sprites off */
+/* $C004C8: all sprites off, with the registers the BIOS leaves behind (games rely on them: KOF 2000 divides
+   d0 with only its low byte loaded, and with a stale upper word its demo crashed after the title).
+   Cartridge BIOS (AES neo-epo $C169DC, MVS sp-s2 $C1839A, identical): SCB2 $0FFF, SCB3 0, SCB4 $BE00, then
+   $00FF into VRAM $0000-$003E (modulo 2); d0 = $000000FF, d1 = $0000FFFF, a0 = $3C0002.
+   CD BIOS (neocd_z $C091C8): SCB2 $0FFF, SCB3 0, SCB4 $B000; d0.w = $B000, d7.w = $FFFF, a0 = $3C0002. */
+static void lsp_1st(void)
 {
     vram_fill(0x8000, 0x0FFF, 0x200);
     vram_fill(0x8200, 0x0000, 0x200);
-    vram_fill(0x8400, 0xB000, 0x200);
+    if (ng->sys == SYS_AES) {
+        vram_fill(0x8400, 0xBE00, 0x200);
+        bus_write16(0x3C0000, 0x0000);
+        bus_write16(0x3C0004, 2);
+        for (int i = 0; i < 0x20; i++) bus_write16(0x3C0002, 0x00FF);
+        m68k_set_reg(M68K_REG_D0, 0x000000FF);
+        m68k_set_reg(M68K_REG_D1, 0x0000FFFF);
+    } else {
+        vram_fill(0x8400, 0xB000, 0x200);
+        m68k_set_reg(M68K_REG_D0, (m68k_get_reg(NULL, M68K_REG_D0) & 0xFFFF0000u) | 0xB000);
+        m68k_set_reg(M68K_REG_D7, m68k_get_reg(NULL, M68K_REG_D7) | 0xFFFF);
+    }
+    m68k_set_reg(M68K_REG_A0, 0x3C0002);
 }
 
 /* $C004CE MESS_OUT: processes the pointer list $10FF00..[$10FDBE]. Every command list consists of pairs
@@ -565,6 +601,8 @@ bool hle_watchdog_line(void)
     if (!ngl_mvs || ng->sys != SYS_AES || ++wd_lines < 8 * LINES_PER_FRAME) return false;
     wd_lines = 0;
     port_log("MVS: watchdog reset (frame %llu)\n", (unsigned long long)ng->frame);
+    /* A 68000 reset leaves D0-D7 and A0-A6 alone. Reset the live register state. */
+    if (recomp_active()) recomp_sync_to_musashi();
     mvs_save_backup();
     mvs_warm = true;
     hle_boot_cart(true);
@@ -572,6 +610,12 @@ bool hle_watchdog_line(void)
 }
 
 static bool mvs_credits(void) { return ngl_sram[SRAM_CREDITS] || ngl_sram[SRAM_CREDITS + 1]; }
+
+static void mvs_set_credits(int station, uint8_t amount)
+{
+    ngl_sram[SRAM_CREDITS + station] = amount;
+    if (ngl_ftc1b) ngl_sram[SRAM_CREDITS + 2 + station] = amount;
+}
 
 /* coins ($C12768/$C128A6): each slot counts coins up to its "coins needed" and then adds its credits; the
    compulsion timer restarts and COIN_SOUND is due once per coin. Free play counts coins as well. */
@@ -584,12 +628,14 @@ static void mvs_coins(void)
         const uint8_t *set = &ngl_sram[SRAM_COIN1 + 2 * k];
         if (++mvs_coin_count[k] >= set[0]) {
             mvs_coin_count[k] = 0;
-            ngl_sram[SRAM_CREDITS] = bcd_add(ngl_sram[SRAM_CREDITS], set[1]);
+            int station = ngl_ftc1b ? k : 0;
+            mvs_set_credits(station, bcd_add(ngl_sram[SRAM_CREDITS + station], set[1]));
         }
         RAM(BIOS_COMP_TIMER) = ngl_sram[SRAM_COMPULSION];
         RAM(BIOS_COMP_TIMER + 1) = ngl_sram[SRAM_COMPULSION + 1];
         mvs_coin_sounds++;
-        if (ng->trace) port_log("MVS: coin %d, credits %02x (frame %llu)\n", k + 1, ngl_sram[SRAM_CREDITS], (unsigned long long)ng->frame);
+        if (ng->trace) port_log("MVS: coin %d, credits %02x (frame %llu)\n", k + 1,
+                                ngl_sram[SRAM_CREDITS + (ngl_ftc1b ? k : 0)], (unsigned long long)ng->frame);
     }
 }
 
@@ -600,6 +646,13 @@ static uint8_t mvs_start_filter(uint8_t want)
     static const uint8_t need[4] = { 2, 1, 1, 2 }, grant[8] = { 3, 1, 2, 3, 0, 0, 0, 0 };
     int i = want & 3;
     if (!i) return 0;
+    if (ngl_ftc1b) {   /* sp-45 $C108C8 checks the two stations independently */
+        if (!ngl_free_play) {
+            if (!ngl_sram[SRAM_CREDITS]) i &= ~1;
+            if (!ngl_sram[SRAM_CREDITS + 1]) i &= ~2;
+        }
+        return (uint8_t)i;
+    }
     if ((i & 2) && RAM(BIOS_USER_MODE) == 1) i = 0;
     if (!ngl_free_play && ngl_sram[SRAM_CREDITS] < need[i]) i += 4;
     return grant[i];
@@ -616,7 +669,11 @@ static void mvs_after_player_start(void)
     mvs_forced = 0;
     if (!ngl_free_play)
         for (int p = 0; p < 2; p++)
-            if (f & (1 << p)) ngl_sram[SRAM_CREDITS] = bcd_sub(ngl_sram[SRAM_CREDITS], 1, NULL);
+            if (f & (1 << p)) {
+                int station = ngl_ftc1b ? p : 0;
+                if (ngl_ftc1b && !ngl_sram[SRAM_CREDITS + station]) station ^= 1;
+                mvs_set_credits(station, bcd_sub(ngl_sram[SRAM_CREDITS + station], 1, NULL));
+            }
     ngl_sram_locked = true;   /* $C12912 ends with $C121C6 */
 }
 
@@ -625,6 +682,11 @@ static void mvs_credit_check(void)
 {
     RAM(BIOS_CREDIT_DEC + 2) = RAM(BIOS_CREDIT_DEC + 3) = 0;
     if (ngl_free_play) return;
+    if (ngl_ftc1b) {   /* sp-45 $C10904: one credit balance per station */
+        for (int p = 0; p < 2; p++)
+            if (ngl_sram[SRAM_CREDITS + p] < RAM(BIOS_CREDIT_DEC + p)) RAM(BIOS_CREDIT_DEC + p) = 0;
+        return;
+    }
     uint8_t c = ngl_sram[SRAM_CREDITS];
     bool borrow;
     if (RAM(BIOS_USER_MODE) == 1 && !RAM(BIOS_CREDIT_DEC)) {   /* title: P2 alone asks for a game for two */
@@ -649,8 +711,10 @@ static void mvs_credit_down(void)
     ngl_sram_locked = true;   /* $C1299A ends with $C121C6 */
     if (ngl_free_play) return;
     for (int p = 0; p < 2; p++)
-        if (RAM(BIOS_CREDIT_DEC + p))
-            ngl_sram[SRAM_CREDITS] = bcd_sub(ngl_sram[SRAM_CREDITS], RAM(BIOS_CREDIT_DEC + p), NULL);
+        if (RAM(BIOS_CREDIT_DEC + p)) {
+            int station = ngl_ftc1b ? p : 0;
+            mvs_set_credits(station, bcd_sub(ngl_sram[SRAM_CREDITS + station], RAM(BIOS_CREDIT_DEC + p), NULL));
+        }
 }
 
 /* calls a game routine from inside a BIOS call: it returns to ret (an HLE address), which finishes the BIOS
@@ -681,13 +745,49 @@ static void update_player(int p, uint8_t cur)
     prev_in[p] = cur;
 }
 
+static uint8_t ftc1b_read_inputs(void)
+{
+    uint8_t start = 0;
+    for (unsigned pair = 0; pair < 2; pair++) {
+        bus_write8(0x380001, (uint8_t)pair);
+        start |= (uint8_t)((~bus_read8(0x380000) & 0x05) << (pair * 4));
+        for (unsigned side = 0; side < 2; side++) {
+            uint32_t base = BIOS_P1STATUS + 6 * (2 * pair + side);
+            uint8_t prev = RAM(base + 2), cur = (uint8_t)~bus_read8(0x300000 + 0x40000 * side);
+            uint8_t timer = RAM(base + 5), repeat = cur;
+            /* sp-45 $C176A4: the repeat timer starts at 16, then reloads at 8. */
+            if (cur != prev) timer = 16;
+            else if ((int8_t)--timer < 0) timer = 8;
+            else repeat = 0;
+            RAM(base + 1) = prev;
+            RAM(base + 2) = cur;
+            RAM(base + 3) = (uint8_t)(cur & ~prev);
+            RAM(base + 4) = repeat;
+            RAM(base + 5) = timer;
+        }
+    }
+    bus_write8(0x380001, 0);
+    return start;
+}
+
 /* controllers and start/select (first half of SYSTEM_IO); arcade mode: coins as well */
 static void read_inputs(void)
 {
-    update_player(0, ng->in_p1);
-    update_player(1, ng->in_p2);
+    /* Cartridge SYSTEM_IO starts by advancing the 32-bit BIOS frame counter
+       (sp-s2 $C11680, neo-epo $C113B4). Games can use its low byte as a random stride. */
+    if (ng->sys == SYS_AES) {
+        uint8_t *counter = &ng->ram[0x10FE88];
+        wr32(counter, rd32(counter) + 1);
+    }
     uint8_t st = ng->in_status;
-    if (ngl_mvs) st &= ST_P1START | ST_P2START;   /* an MVS has no select buttons */
+    if (ngl_ftc1b) {
+        st = ftc1b_read_inputs();
+        RAM(BIOS_STATCHANGE_RAW) = (uint8_t)(st & ~RAM(BIOS_STATCURNT_RAW));
+    } else {
+        update_player(0, ng->in_p1);
+        update_player(1, ng->in_p2);
+        if (ngl_mvs) st &= ST_P1START | ST_P2START;   /* an MVS has no select buttons */
+    }
     uint8_t old = RAM(BIOS_STATCURNT_RAW);
     RAM(BIOS_STATCURNT) = st;
     RAM(BIOS_STATCHANGE) = (uint8_t)(st & ~old);
@@ -795,8 +895,116 @@ static void cdda_command(uint8_t cmd, uint8_t track)
     }
 }
 
+static void eye_frame(void);
+static uint8_t eye_active;
+
+#define CD_DRIVE_READ_CURSOR  0x10F650
+#define CD_DRIVE_WRITE_CURSOR 0x10F651
+#define CD_DRIVE_QUEUE        0x10F472
+#define CD_SECTOR_PENDING     0x10F657
+#define CD_SECTOR_COUNT       0x10F688
+#define CD_DECODER_BUSY       0x10F6B6
+#define CD_READ_MSF           0x10F6C8
+#define CD_SECTOR_HEADER      0x10F6D0
+#define CD_SECTOR_BUFFER      0x111204
+
+static void cd_lba_to_msf(uint8_t *out, uint32_t lba)
+{
+    uint64_t frame = (uint64_t)lba + 150;
+    out[0] = bcd((int)(frame / 4500 % 100));
+    out[1] = bcd((int)(frame / 75 % 60));
+    out[2] = bcd((int)(frame % 75));
+}
+
+/* The BIOS normally services this work-RAM command ring from the drive interrupt.
+   The TOC entries are available directly from the mounted image. */
+static void cd_drive_commands(void)
+{
+    if (!(ng->irq_mask & 0x10)) return;
+    uint8_t cursor = RAM(CD_DRIVE_READ_CURSOR);
+    if (cursor == RAM(CD_DRIVE_WRITE_CURSOR)) return;
+    uint8_t cmd = RAM(CD_DRIVE_QUEUE + cursor);
+    if (cmd != 5 && cmd != 6 && cmd != 9) return;
+    if (ng->trace) port_log("CD drive queue command %02x cursor %02x (frame %llu)\n", cmd, cursor,
+                            (unsigned long long)ng->frame);
+    if (cmd == 5) {                        /* pause, C0C506 */
+        ng->cdda_paused = true;
+        RAM(0x10F649) = 1;
+        RAM(CD_DRIVE_READ_CURSOR)++;
+        return;
+    }
+    if (cmd == 6) {                        /* stop, C0C566 */
+        ng->cdda_track = 0;
+        ng->cdda_paused = false;
+        RAM(0x10F649) = 1;
+        RAM(0x10F64B) = 1;
+        RAM(CD_DRIVE_READ_CURSOR)++;
+        return;
+    }
+    int tracks = disc_track_count();
+    for (int t = 1; t <= tracks; t++) {
+        uint8_t msf[3];
+        cd_lba_to_msf(msf, disc_track_lba(t));
+        memcpy(&RAM(0x10F572 + (t - 1) * 2), msf, 2);
+        memcpy(&RAM(0x10F798 + (t - 1) * 3), msf, 3);
+    }
+    uint8_t leadout[3];
+    cd_lba_to_msf(leadout, disc_track_lba(tracks + 1));
+    memcpy(&RAM(0x10F572 + tracks * 2), leadout, 2);
+    RAM(0x10F64A) = bcd(tracks);
+    RAM(0x10F797) = 1;                    /* track 1 contains data */
+    RAM(0x10FEBB) = 1;                    /* TOC ready */
+    RAM(CD_DRIVE_READ_CURSOR)++;
+}
+
+/* Service BIOS decoder mode $F, where the game consumes one sector at a time
+   from the BIOS scratch buffer. Leave the buffer alone until it requests more. */
+static void cd_decoder_frame(void)
+{
+    if (!(ng->irq_mask & 0x400) || !RAM(CD_DECODER_BUSY) ||
+        !(RAM(CD_SECTOR_PENDING) & 1) || (RAM(0x10FE0F) & 15) != 15) return;
+    uint16_t sectors = rd16(&RAM(CD_SECTOR_COUNT));
+    if (!sectors) {
+        RAM(CD_DECODER_BUSY) = 0;
+        return;
+    }
+    uint8_t *msf = &RAM(CD_READ_MSF);
+    unsigned position[3];
+    for (int i = 0; i < 3; i++)
+        position[i] = (msf[i] >> 4) * 10 + (msf[i] & 15);
+    uint32_t frame = position[0] * 4500 + position[1] * 75 + position[2];
+    uint32_t data_start = 150 + disc_track_lba(1);
+    if (frame < data_start || !disc_read_sector(frame - data_start, &RAM(CD_SECTOR_BUFFER))) return;
+    if (ng->trace) port_log("CD decoder read LBA %u, %u sectors left (frame %llu)\n",
+                           frame - data_start, sectors - 1, (unsigned long long)ng->frame);
+    memcpy(&RAM(CD_SECTOR_HEADER), msf, 3);
+    RAM(CD_SECTOR_HEADER + 3) = 1;
+    cd_lba_to_msf(msf, frame - 149);
+    wr16(&RAM(CD_SECTOR_COUNT), --sectors);
+    if (!sectors) RAM(CD_DECODER_BUSY) = 0;
+    RAM(0x10FDC2) = 0;
+}
+
+static void cd_init_low_level(void)
+{
+    uint32_t lba, sectors;
+    disc_root_info(&lba, &sectors);
+    wr16(&RAM(0x10F6A6), sectors <= UINT16_MAX ? (uint16_t)sectors : 0);
+    cd_lba_to_msf(&RAM(0x10F6A8), disc_track_lba(1) + lba);
+    cd_dma_reset();
+    /* The BIOS stages the first program sector before publishing the game vectors. */
+    memcpy(&RAM(0x110004), ng->ram, 2048);
+    wr32(&RAM(0x11C808), 0xC0C760);
+    wr32(&RAM(0x11C80C), 0xC0C814);
+}
+
 void hle_frame(void)
 {
+    if (eye_active) eye_frame();
+    if (ng->sys == SYS_CD) {
+        cd_drive_commands();
+        cd_decoder_frame();
+    }
     if (ng->trace && ng->frame % 300 == 0)
         port_log("CDDA state track=%d paused=%d loop=%d pos=%u/%u (frame %llu)\n", ng->cdda_track, ng->cdda_paused,
                  ng->cdda_loop, ng->cdda_pos, ng->cdda_len, (unsigned long long)ng->frame);
@@ -1030,19 +1238,392 @@ void hle_print_dips(void)
     fputs(buf, stdout);
 }
 
+/* ---------- BIOS eye-catcher (header byte $114 = 0) -------------------------
+ * The "NEO-GEO MAX 330 MEGA PRO-GEAR SPEC" logo that the BIOS draws for games whose header byte $114 is 0.
+ * Optional: it needs the data of a cartridge BIOS (palettes, sprite layouts, MESS_OUT lists), which the
+ * launcher does not ship; it is read from the user's files (hle_load_cart_bios). The logo tiles themselves
+ * are in the game's C-ROM (tile numbers $115 << 8) and S-ROM.
+ * The step machine is rebuilt in C from the MVS BIOS sp-s2 ($C17E26, steps at $C17EC8; the AES BIOS neo-epo
+ * has the same code at $C16468), read with capstone; no BIOS code runs. The game CPU is parked meanwhile
+ * (STOP with interrupts masked, as no game code runs during the BIOS's own loop) and hle_frame() does what
+ * the BIOS's main loop does after each VBlank. Variables live where the BIOS keeps them ($10F300 + offset). */
+#define EYE_PARK 0xC0FF12                 /* STOP #$2700, put into the BIOS buffer by the loaders */
+#define A5(o) (0x10F300 + (o))
+static uint8_t eye_wait;                  /* frames the BIOS spends in the Z80 handshake ($C11FB2) */
+static bool eye_bios_ok;                  /* a cartridge BIOS with the known data layout is loaded */
+static uint8_t eye_sfix[0x20000];         /* the BIOS's FIX ROM (US screen) */
+static bool eye_have_sfix;
+bool ngl_fix_board;                       /* $3A000B/$3A001B: FIX layer from the BIOS's sfix */
+
+const uint8_t *hle_board_fix(void) { return ngl_fix_board && eye_have_sfix ? eye_sfix : NULL; }
+
+static void system_return_ex(bool demo_end, bool after_eye);
+static void lsp_1st(void);
+static void fix_clear(void);
+
+static uint16_t er16(uint32_t o) { return bus_read16(A5(o)); }
+static void ew16(uint32_t o, uint16_t v) { bus_write16(A5(o), v); }
+static void eye_push(uint32_t list)       /* a pointer into the MESS_OUT queue ($10FDBE) */
+{
+    uint32_t q = bus_read32(0x10FDBE);
+    bus_write32(q, list);
+    bus_write32(0x10FDBE, q + 4);
+}
+static void eye_palette(uint8_t n)        /* $C18346 */
+{
+    bus_write32(A5(0x9E8), 0xC1F03E + 12u * n);
+    ew16(0x9E6, 1);
+}
+static void eye_fix_clear20(void)         /* $C13A3C: FIX layer to tile $20, MESS_OUT queue emptied */
+{
+    bus_write32(0x10FDBE, 0x10FF00);
+    bus_write16(0x3C0004, 1);
+    bus_write16(0x3C0000, 0x7000);
+    for (int i = 0; i < 0x500; i++) bus_write16(0x3C0002, 0x0020);
+}
+static void eye_sprites(uint32_t tab, uint16_t vaddr, uint16_t attr, uint16_t *d2)   /* $C1830A */
+{
+    bus_write16(0x3C0004, 1);
+    for (int sp = 0; sp < 18; sp++, vaddr += 0x40) {
+        bus_write16(0x3C0000, vaddr);
+        for (int k = 0; k < 4; k++) {
+            *d2 = (uint16_t)((*d2 & 0xFF00) | bus_read8(tab++));
+            bus_write16(0x3C0002, *d2);
+            bus_write16(0x3C0002, attr);
+        }
+        *d2 = (uint16_t)((*d2 & 0xFF00) | 0xFF);
+        for (int k = 0; k < 28; k++) { bus_write16(0x3C0002, *d2); bus_write16(0x3C0002, 0); }
+    }
+}
+
+static void eye_step0(void)               /* $C17F0E: set up */
+{
+    for (int bank = 1; bank >= 0; bank--) {
+        bus_write8(bank ? 0x3A000F : 0x3A001F, 0);
+        for (uint32_t a = 0x400000; a < 0x402000; a += 2) bus_write16(a, 0);
+    }
+    fix_clear();
+    lsp_1st();
+    bus_write32(0x400002, 0x0DDD0000);
+    uint16_t d2 = (uint16_t)(bus_read8(0x115) << 8);
+    eye_sprites(0xC1F27E, 0x0040, 0x0F01, &d2);
+    eye_sprites(0xC1F2C6, 0x04C0, 0x0F00, &d2);
+    bus_write16(0x3C0000, 0x0000);
+    bus_write16(0x3C0004, 2);
+    for (int i = 0; i < 32; i++) bus_write16(0x3C0002, d2);
+    eye_push(0xC1F30E);
+    ew16(0x948, 0xE404);
+    for (int i = 0; i < 35; i++) ew16(0x94A + 2 * i, 0x0044);
+    ew16(0x96C, 0);
+    ew16(0x900, 0x4B80);
+    for (int i = 0; i < 18; i++) ew16(0x990 + 2 * i, 0x00FF);
+    for (int i = 0; i < 18; i++) ew16(0x9B4 + 2 * i, 0x0FFF);
+    eye_palette(0);
+    ew16(0x9DC, 0);
+    ew16(0x9D8, 1);
+}
+
+/* the US ("Winners don't use drugs") and Japan screens after the logo ($C18208), and their end ($C182AE) */
+static bool eye_region_end(void)          /* true: SYSTEM_RETURN follows */
+{
+    if (er16(0x9D8) == 9 && RAM(BIOS_COUNTRY)) {
+        bus_write32(0x400002, 0);
+        eye_fix_clear20();
+        sound_write_cmd(1);
+        sound_write_cmd(3);
+        ngl_fix_board = false;            /* $3A001B */
+    }
+    return true;
+}
+
+static bool eye_step(void)                /* one step of $C17EC8; true: the eye-catcher is over */
+{
+    uint16_t st = er16(0x9D8), c;
+    switch (st) {
+    case 0: eye_step0(); break;
+    case 1:                               /* $C18012: slide in */
+        c = (uint16_t)(er16(0x9DC) + 1); ew16(0x9DC, c);
+        if (c == 5 && !(ngl_mvs && ngl_sram[0x46])) sound_write_cmd(2);   /* jingle of the game's M1 */
+        if (c & 1) break;
+        ew16(0x900, (uint16_t)(er16(0x900) - 0x480));
+        c = (uint16_t)(er16(0x990) + 0x100);
+        for (int i = 0; i < 18; i++) ew16(0x990 + 2 * i, c);
+        if (c == 0x0FFF) { ew16(0x9DA, 0); ew16(0x9DC, 0x0A); ew16(0x9D8, 2); }
+        break;
+    case 2: case 6:                       /* $C18074 / $C18194: wait */
+        c = (uint16_t)(er16(0x9DC) - 1); ew16(0x9DC, c);
+        if (!c) { ew16(0x9D8, st + 1); if (st == 6) { ew16(0x9DC, 0); ew16(0x9DA, 0); } }
+        break;
+    case 3:                               /* $C18082 */
+        c = (uint16_t)(er16(0x9DC) + 1); ew16(0x9DC, c);
+        if (c & 1) break;
+        c = er16(0x9DA); eye_palette(bus_read8(0xC1F00E + c)); ew16(0x9DA, (uint16_t)(c + 1));
+        ew16(0x948, (uint16_t)(er16(0x948) - 0x100));
+        { uint8_t b = bus_read8(A5(0x991)); bus_write8(A5(0x991), (uint8_t)(b - 0x10)); if (b >= 0x10) break; }
+        ew16(0x9B4, 0x0F00);
+        ew16(0x96C, er16(0x948));
+        ew16(0x948, 0x6404);
+        ew16(0x924, 0x0800);
+        ew16(0x9D8, 4); ew16(0x9DC, 0); ew16(0x9DE, 0); ew16(0x9E0, 0x71B0);
+        bus_write32(A5(0x9E2), 0xC1F34A);
+        break;
+    case 4: {                             /* $C180DC */
+        c = (uint16_t)(er16(0x9DC) + 1); ew16(0x9DC, c);
+        if (c & 1) break;
+        c = er16(0x9DA); eye_palette(bus_read8(0xC1F00E + c)); ew16(0x9DA, (uint16_t)(c + 1));
+        ew16(0x96C, (uint16_t)(er16(0x96C) + 0x100));
+        uint8_t b = bus_read8(A5(0x9B5));
+        if (!b) b = 0xFF;
+        b = (uint8_t)(b + 0x10);
+        bus_write8(A5(0x9B5), b);
+        if (b == 0xFF) { ew16(0x9DC, 0); ew16(0x9D8, 5); }
+        break;
+    }
+    case 5: {                             /* $C1811A: "MAX 330 MEGA / PRO-GEAR SPEC", one column per 4 frames */
+        c = (uint16_t)(er16(0x9DC) + 1); ew16(0x9DC, c);
+        if (c & 3) break;
+        uint32_t q = bus_read32(0x10FDBE);
+        bus_write32(q, 0); bus_write32(q + 4, 0x03010002); bus_write16(q + 8, 0x0102); bus_write16(q + 10, 0x0003);
+        bus_write16(q + 12, er16(0x9E0)); bus_write16(q + 14, 0x0004); bus_write32(q + 16, bus_read32(A5(0x9E2)));
+        bus_write16(q + 20, 0x0000);
+        bus_write32(0x10FDBE, q + 22);
+        bus_write32(A5(0x9E2), bus_read32(A5(0x9E2)) + 4);
+        ew16(0x9E0, (uint16_t)(er16(0x9E0) + 0x20));
+        c = (uint16_t)(er16(0x9DE) + 1); ew16(0x9DE, c);
+        if (c == 0x0F) ew16(0x9E0, 0x7192);
+        if (c == 0x20) { ew16(0x9D8, 6); ew16(0x9DC, 0x14); }
+        break;
+    }
+    case 7: {                             /* $C181AE: fade */
+        c = (uint16_t)(er16(0x9DC) + 1); ew16(0x9DC, c);
+        if (c & 1) break;
+        c = er16(0x9DA); eye_palette(bus_read8(0xC1F02E + c)); ew16(0x9DA, (uint16_t)(c + 1));
+        if (c + 1 == 0x10) {
+            bus_write16(0x3C0000, 0x7469);
+            bus_write16(0x3C0002, 0x007B);
+            ew16(0x9DC, 0xB4);
+            ew16(0x9D8, 8);
+        }
+        break;
+    }
+    case 8:                               /* $C18208: hold, then the region screen */
+        c = (uint16_t)(er16(0x9DC) - 1); ew16(0x9DC, c);
+        if (c) break;
+        if (ngl_mvs && RAM(BIOS_COUNTRY) == 1) {          /* $C1822C */
+            sound_write_cmd(1);
+            eye_wait = 2;                 /* $C11FB2 handshake and $C1870C */
+            ngl_fix_board = true;         /* $3A000B */
+            bus_write32(0x400002, 0);
+            for (int i = 0; i < 8; i++) bus_write32(0x400020 + 4 * i, bus_read32(0xC1F58A + 4 * i));
+            eye_fix_clear20();
+            eye_push(0xC1F5AA);
+        } else if (RAM(BIOS_COUNTRY) == 0) {              /* $C18288 */
+            bus_write32(0x400002, 0x0EEE0000);
+            eye_fix_clear20();
+            eye_push(0xC1F652);
+        } else return true;
+        ew16(0x9DC, 0x12C);
+        ew16(0x9D8, 9);
+        break;
+    case 9:                               /* $C182A6 */
+        c = (uint16_t)(er16(0x9DC) - 1); ew16(0x9DC, c);
+        if (!c) return eye_region_end();
+        break;
+    default: return true;
+    }
+    return false;
+}
+
+static void eye_finish(void)
+{
+    eye_active = 0;
+    if (recomp_active()) recomp_sync_to_musashi();
+    ngl_mus_set_stopped(0);
+    /* the BIOS's SYSTEM_RETURN ($C112D2) clears the palettes, the FIX layer and the sprites */
+    for (uint32_t a = 0x400000; a < 0x402000; a += 2) bus_write16(a, 0);
+    eye_fix_clear20();
+    lsp_1st();
+    system_return_ex(false, true);
+    if (recomp_active()) recomp_sync_from_musashi();
+}
+
+/* once per frame (VBlank) while the eye-catcher runs: what the BIOS VBlank does (MESS_OUT, inputs and coins,
+   watchdog), then its main loop ($C17E4C): exit checks, palette, one step, the sprite list for the next VBlank */
+static void eye_frame(void)
+{
+    hle_watchdog_kick();
+    mess_out();
+    read_inputs();
+    if (eye_wait) { eye_wait--; return; }
+    if (eye_active == 2) { eye_active = 1; eye_push(0xC17EF0); return; }
+    if (ngl_mvs) {
+        if (mvs_credits()) { eye_region_end(); eye_finish(); return; }          /* $C17E72 -> $C182AE */
+    } else if ((RAM(0x10FDEB) & 0xF0) || (RAM(BIOS_STATCHANGE) & ST_P1START)) {   /* $C17E84: skip */
+        eye_finish();
+        return;
+    }
+    if (er16(0x9E6)) {
+        uint32_t src = bus_read32(A5(0x9E8));
+        for (int i = 0; i < 5; i++) bus_write16(0x4001E2 + 2 * i, bus_read16(src + 2 * i));
+        bus_write16(0x401FFE, bus_read16(src + 10));
+        ew16(0x9E6, 0);
+    }
+    if (eye_step()) { eye_finish(); return; }
+    eye_push(0xC17EF0);
+}
+
+static bool eye_start(void)
+{
+    if (!eye_bios_ok || ng->sys != SYS_AES || bus_read8(GAME_EYECATCH) != 0) return false;
+    sound_write_cmd(3);
+    ew16(0x9D8, 0);
+    ew16(0x9E6, 0);
+    ng->shadow = false;                   /* $3A0001 */
+    eye_active = 2;
+    eye_wait = 0;
+    m68k_set_reg(M68K_REG_A7, 0x10F300);
+    m68k_set_reg(M68K_REG_SR, 0x2700);
+    m68k_set_reg(M68K_REG_PC, EYE_PARK);
+    ngl_mus_set_stopped(1);
+    if (ng->trace) port_log("HLE: BIOS eye-catcher (frame %llu)\n", (unsigned long long)ng->frame);
+    return true;
+}
+
+/* the cartridge BIOS for the eye-catcher and the data tables: from the game's ZIP (FBNeo sets carry the
+   BIOS files), else neogeo.zip or aes.zip next to it, else a loose file (loose_find). Only versions whose eye-catcher data sits at
+   $C1F000-$C1F6FF as in sp-s2 (checked: sp-s2, sp-s, sp-e, the AES neo-epo). */
+static bool zip_find(const char *zip, uint32_t crc, uint8_t *out, size_t n)
+{
+    mz_zip_archive z;
+    memset(&z, 0, sizeof z);
+    if (!mz_zip_reader_init_file(&z, zip, 0)) return false;
+    bool ok = false;
+    for (mz_uint i = 0; i < mz_zip_reader_get_num_files(&z) && !ok; i++) {
+        mz_zip_archive_file_stat st;
+        if (!mz_zip_reader_file_stat(&z, i, &st) || st.m_crc32 != crc || st.m_uncomp_size != n) continue;
+        ok = mz_zip_reader_extract_to_mem(&z, i, out, n, 0);
+    }
+    mz_zip_reader_end(&z);
+    return ok;
+}
+
+/* a loose BIOS file (.neo collections keep them in the ROM folder, the games in sub folders): dir and up to two
+   folders above it, any of the given names, checked by size and CRC32 */
+static bool loose_find(const char *dir, const char *const *names, uint32_t crc, uint8_t *out, size_t n)
+{
+    char d[1024];
+    snprintf(d, sizeof d, "%s", dir);
+    for (int up = 0; up < 3; up++) {
+        for (int i = 0; names[i]; i++) {
+            char p[1200];
+            snprintf(p, sizeof p, "%s%s", d, names[i]);
+            FILE *f = plat_fopen(p, "rb");
+            if (!f) continue;
+            bool ok = fread(out, 1, n, f) == n && fgetc(f) == EOF && (uint32_t)mz_crc32(MZ_CRC32_INIT, out, n) == crc;
+            fclose(f);
+            if (ok) { port_log("BIOS: loose file %s\n", p); return true; }
+        }
+        size_t l = strlen(d);                       /* one folder up: cut "name/" */
+        if (l < 2) break;
+        d[l - 1] = 0;
+        char *sl = strrchr(d, '/');
+#ifdef _WIN32
+        char *bs = strrchr(d, '\\'); if (bs && (!sl || bs > sl)) sl = bs;
+#endif
+        if (!sl) break;
+        sl[1] = 0;
+    }
+    return false;
+}
+
+void hle_load_cart_bios(const char *game_zip)
+{
+    static const struct { uint32_t crc; const char *name; } known[] = {
+        { 0x9036D879, "sp-s2.sp1" }, { 0xC7F2FA45, "sp-s.sp1" }, { 0x2723A5B5, "sp-e.sp1" }, { 0xD27A71F1, "neo-epo.bin" } };
+    char dir[1024], cand[3][1100];
+    snprintf(dir, sizeof dir, "%s", game_zip);
+    char *sl = strrchr(dir, '/');
+#ifdef _WIN32
+    char *bs = strrchr(dir, '\\'); if (bs && (!sl || bs > sl)) sl = bs;
+#endif
+    if (sl) sl[1] = 0; else dir[0] = 0;
+    snprintf(cand[0], sizeof cand[0], "%s", game_zip);
+    snprintf(cand[1], sizeof cand[1], "%sneogeo.zip", dir);
+    snprintf(cand[2], sizeof cand[2], "%saes.zip", dir);
+    static uint8_t rom[0x20000];
+    eye_bios_ok = false;
+    for (unsigned k = 0; k < sizeof known / sizeof *known && !eye_bios_ok; k++)
+        for (int c = 0; c < 4 && !eye_bios_ok; c++) {
+            static const char *const loose[] = { "sp-s2.sp1", "sp-s.sp1", "sp-e.sp1", "neo-epo.sp1", "neo-epo.bin", NULL };
+            if (c < 3 ? !zip_find(cand[c], known[k].crc, rom, sizeof rom) : !loose_find(dir, loose, known[k].crc, rom, sizeof rom)) continue;
+            for (size_t i = 0; i < sizeof rom; i += 2) for (int m = 0; m < 4; m++) {   /* words are stored LE */
+                ng->bios[m * 0x20000 + i] = rom[i + 1];
+                ng->bios[m * 0x20000 + i + 1] = rom[i];
+            }
+            wr16(&ng->bios[EYE_PARK & 0x7FFFF], 0x4E72); wr16(&ng->bios[(EYE_PARK & 0x7FFFF) + 2], 0x2700);
+            ng->have_bios = true;
+            eye_bios_ok = true;
+            port_log("BIOS: %s from %s (eye-catcher, data tables)\n", known[k].name, c < 3 ? cand[c] : "the ROM folder");
+        }
+    eye_have_sfix = false;
+    for (int c = 0; c < 3 && !eye_have_sfix; c++) eye_have_sfix = zip_find(cand[c], 0xC2EA0CFD, eye_sfix, sizeof eye_sfix);
+    static const char *const sfix_names[] = { "sfix.sfix", "sfix.sfx", NULL };
+    if (!eye_have_sfix) eye_have_sfix = loose_find(dir, sfix_names, 0xC2EA0CFD, eye_sfix, sizeof eye_sfix);
+    /* the zoom table ROM 000-lo.lo (128 KiB, the first 64 KiB are used) when the set has none: same places */
+    extern bool cart_have_lo;
+    if (!cart_have_lo) {
+        static uint8_t lo[0x20000];
+        static const char *const lo_names[] = { "000-lo.lo", NULL };
+        for (int c = 1; c < 3 && !cart_have_lo; c++) cart_have_lo = zip_find(cand[c], 0x5A86CFF2, lo, sizeof lo);
+        if (!cart_have_lo) cart_have_lo = loose_find(dir, lo_names, 0x5A86CFF2, lo, sizeof lo);
+        if (cart_have_lo) memcpy(ng->zoomy, lo, sizeof ng->zoomy);
+    }
+    if (!eye_bios_ok) port_log("BIOS: no cartridge BIOS found (sp-s2/sp-s/sp-e/neo-epo) - no BIOS eye-catcher\n");
+}
+
+/* save states: an optional tail, so states without it (older versions) still load */
+void hle_state_tail(ngstate_t *s)
+{
+    if (!st_more(s)) { eye_active = 0; eye_wait = 0; ngl_fix_board = false; return; }
+    ST_IO(s, eye_active);
+    ST_IO(s, eye_wait);
+    ST_IO(s, ngl_fix_board);
+}
+
 /* ---------- Instruction-Hook ------------------------------------------------ */
 /* diagnostics: NGL_PCTRACE=1 remembers the last 64 instruction addresses (printed on exception/breakpoint) */
 /* SYSTEM_RETURN: back to the title/demo (user mode 1). Home system: request 2. Arcade mode ($C112D2 and the
    BIOS states 2/3/6): save the game's backup data, the title (request 3) while there are credits, else the
    demo (2); starts count again after 10 frames. After a game (state 3) the title may come again and the
-   compulsion timer restarts; after DEMO_END (state 6) the timer keeps running from the coin. */
-static void system_return(void)
+   compulsion timer restarts; after DEMO_END (state 6) the timer keeps running from the coin.
+   The BIOS's eye-catcher (state 1, $C111A0 -> $C17E26) comes at power on and after every title/demo for a
+   slot whose header byte $114 is 0 ($D00058 = first such slot, $C11F5A; $C113F6, $C114AE); eye_start() runs
+   it when a cartridge BIOS was found. Games with $114 = 1 show their own eye-catcher inside their demo in
+   arcade mode, USER request 1 never comes there with one slot (docs/bios-hle.md "Eye-catcher"). */
+static void system_return(void) { system_return_ex(false, false); }
+
+static void system_return_ex(bool demo_end, bool after_eye)
 {
     wr32(&ng->ram[0x10FDBE & 0x1FFFFF], 0x10FF00);   /* reset the MESS_OUT buffer */
     RAM(0x10FDC2) = 0;
     for (int i = 0; i < 8; i++) RAM(0x10FDB6 + i) = 0; /* player status */
     video_lspc_write(0x3C000C, 7);                     /* acknowledge interrupts */
     sound_write_cmd(3);                                /* Sound-Reset */
+    /* home mode, like the AES BIOS (neo-epo, read with capstone): SYSTEM_RETURN goes from state 0 (after USER
+       request 0) to state 1 ($C11304), from every other state to 2; state 1 ($C111B0) reads header byte $114:
+       1 = the game shows its own eye-catcher (USER request 1, user mode 0), 0 = the BIOS draws it ($C16468,
+       eye_start()), 2 = none. So it comes once, at power on. */
+    if (ng->sys == SYS_AES && !ngl_mvs && RAM(BIOS_USER_REQUEST) == 0 && bus_read8(GAME_EYECATCH) == 1) {
+        RAM(BIOS_USER_MODE) = 0;
+        call_user(1);
+        return;
+    }
+    /* $114 = 0: the BIOS's own eye-catcher (only with a cartridge BIOS from the user's files). Home mode: at
+       power on. Arcade mode: at power on and after every title/demo (state 2 -> 1 at $C1149A with one slot),
+       not after a game (state 3) or DEMO_END (state 6). */
+    if (!after_eye && (ngl_mvs ? RAM(BIOS_USER_REQUEST) == 0 || (!mvs_game_started && !demo_end)
+                               : RAM(BIOS_USER_REQUEST) == 0) && eye_start())
+        return;
     RAM(BIOS_USER_MODE) = 1;
     if (!ngl_mvs) { call_user(2); return; }
     hle_watchdog_kick();   /* $C112EA */
@@ -1112,10 +1693,21 @@ void hle_instr_hook(unsigned int pc)
     }
     if (nbrk) { if (nbrk < 0) break_init(); if (nbrk) break_check(pc); }
     if (pc < 0xC00000 || pc >= 0xD00000) return;
+    /* the cartridge BIOS loads a5 = $10F300 in SYSTEM_IO, CREDIT_CHECK, CARD and CARD_ERROR (AES $C113AE,
+       $C114AC, $C11926, $C1199A; MVS $C1167A, $C117CE, ...) and leaves it there */
+    if (ng->sys == SYS_AES && (pc == 0xC0044A || pc == 0xC00450 || pc == 0xC00468 || pc == 0xC0046E))
+        m68k_set_reg(M68K_REG_A5, 0x10F300);
     switch (pc) {
+    case 0xC0C760:
+    case 0xC0C814: /* Optional CD BIOS loading display callbacks */
+        if (ng->sys == SYS_CD) { do_rts(); return; }
+        break;
     case 0xC00444: /* SYSTEM_RETURN: like the CD BIOS -> user mode 1, request 2 (title/demo) */
     case HLE_RET_DEMO_END: /* arcade mode: the demo ended for a coin -> title */
-        system_return();
+        system_return_ex(pc == HLE_RET_DEMO_END, false);
+        return;
+    case EYE_PARK:         /* the CPU waits while the BIOS eye-catcher runs (hle_frame) */
+        if (eye_active) ngl_mus_set_stopped(1);
         return;
     case 0xC0044A:
         if (ngl_mvs) { if (!mvs_system_io()) do_rts(); return; }
@@ -1221,8 +1813,9 @@ void hle_instr_hook(unsigned int pc)
 }
 
 /* ---------- BIOS data tables ------------------------------------------------
- * The game reads three tables directly from the BIOS ROM:
+ * The game reads four tables directly from the BIOS ROM:
  *   $C02000  arctangent 64x64 bytes: [y*64+x] = round(atan2(y,x)*128/pi), (0,0)=64
+ *   $C03000  distance 64x64 bytes: [y*64+x] = round(sqrt(x*x+y*y)) (Baseball Stars 2: pitch path)
  *   $C04000  |sine| 256 words: round(65536*|sin(pi*k/128)|), 1.0 as $0001
  *   $C04200  256-byte random table (the game's random generator at $82A)
  * With a CD BIOS its data is used; without one the tables are generated. */
@@ -1233,6 +1826,9 @@ static void gen_bios_tables(void)
     for (int y = 0; y < 64; y++)
         for (int x = 0; x < 64; x++)
             b[0x2000 + y * 64 + x] = (x | y) ? (uint8_t)lround(atan2(y, x) * 128.0 / M_PI) : 64;
+    for (int y = 0; y < 64; y++)
+        for (int x = 0; x < 64; x++)
+            b[0x3000 + y * 64 + x] = (uint8_t)lround(sqrt((double)(x * x + y * y)));
     for (int k = 0; k < 256; k++) {
         long v = lround(65536.0 * fabs(sin(M_PI * k / 128.0)));
         wr16(&b[0x4000 + 2 * k], (uint16_t)(v >= 65536 ? 1 : v));
@@ -1240,6 +1836,19 @@ static void gen_bios_tables(void)
     /* reproduce the deviations of the original table (swapped hex digits) */
     wr16(&b[0x4000 + 2 * 94], 0xBDFA);  wr16(&b[0x4000 + 2 * 222], 0xBDFA);
     wr16(&b[0x4000 + 2 * 110], 0x67D4); wr16(&b[0x4000 + 2 * 238], 0x67D4);
+    /* BIOS call table $C00402: "jmp $C0xxxx" entries in every BIOS (cartridge up to $C0047F, CD up to $C0058D).
+       The HLE catches these addresses before they run; some games read the bytes as data (Matrimelee reads
+       the opcode byte $4E of three entries). Target here: the entry itself. */
+    for (int a = 0x402; a + 6 <= (ng->sys == SYS_AES ? 0x480 : 0x58E); a += 6) {
+        wr16(&b[a], 0x4EF9); wr16(&b[a + 2], 0x00C0); wr16(&b[a + 4], (uint16_t)a);
+    }
+    if (ng->sys == SYS_CD) {
+        /* Games can install handlers by reading the vector and following its jump entry. */
+        wr32(&b[0x54], 0xC004F2);
+        wr32(&b[0x58], 0xC004EC);
+        wr32(&b[0x68], 0xC00438);
+        wr32(&b[0x43A], 0xC0A518);
+    }
     /* replacement random table: permutation 0..255 (xorshift, fixed seed) */
     uint8_t *r = &b[0x4200];
     for (int i = 0; i < 256; i++) r[i] = (uint8_t)i;
@@ -1275,6 +1884,18 @@ bool hle_load_bios_data(const char *path)
     return false;
 }
 
+/* BIOS header bytes $C00400/$C00401: system (bit 7: $80 MVS, $00 AES) and region (0 Japan, 1 USA, 2 Europe);
+   the CD BIOS has $FFFF. On hardware they match the console, so they follow the launcher's mode and region –
+   also when a BIOS file of another region was loaded for the eye-catcher. 28 sets read $C00401 (e.g. KOF 2000:
+   region 3 check at $9374), 2 read $C00400 (Crossed Swords). Called after the BIOS data is loaded. */
+void hle_bios_set_header(void)
+{
+    for (unsigned m = 0; m < sizeof ng->bios; m += (ng->sys == SYS_AES ? 0x20000 : sizeof ng->bios)) {
+        ng->bios[m + 0x400] = ng->sys == SYS_AES ? (ngl_mvs ? 0x80 : 0x00) : 0xFF;
+        ng->bios[m + 0x401] = ng->sys == SYS_AES ? (uint8_t)ng->region : 0xFF;
+    }
+}
+
 /* ---------- cold boot ---------------------------------------------------- */
 /* Preset sprite memory like the CD BIOS does before starting a game ($C091D6, callers include $C05920,
  * $C0FAEE; read with REA/Rizin from neocd_z.rom): SCB1 $0000-$5FFF = 0, SCB2 = $0FFF (full size), SCB3 = 0,
@@ -1300,9 +1921,24 @@ static void hle_restart(void)
     read_calendar();
     cdda_mailbox_init();
     cd_ready();
+    cd_init_low_level();
     ng->z80_reset = false;
     sound_reset_z80();
     call_user(0);
+}
+
+static void ftc1b_controller_setup(void)
+{
+    /* sp-45 $C10136 and $C17486: hard DIP 2 requests the mode, while
+       the controller output latch probes the two pairs for the adapter. */
+    RAM(BIOS_4P_REQUESTED) = (uint8_t)(~bus_read8(0x300001) & 2);
+    bus_write8(0x380001, 0x24);
+    uint8_t first = (bus_read8(0x300000) | bus_read8(0x340000)) & IN_A;
+    bus_write8(0x380001, 0x2D);
+    uint8_t second = (bus_read8(0x300000) | bus_read8(0x340000)) & IN_B;
+    bus_write8(0x380001, 0);
+    RAM(BIOS_4P_PLUGGED) = first || second ? 0 : 0xFF;
+    RAM(BIOS_4P_MODE) = RAM(BIOS_4P_REQUESTED) ? RAM(BIOS_4P_PLUGGED) : 0;
 }
 
 /* Cartridge in home mode: no IPL/CD; the P-ROM is already in ram[0..0xFFFFF] (cart_load). Like the AES BIOS:
@@ -1315,6 +1951,7 @@ static void hle_boot_cart(bool reset_cpu)
     cart_prot_reset();
     RAM(BIOS_MVS_FLAG) = ngl_mvs ? 1 : 0;      /* home system (AES) or arcade board (MVS) */
     RAM(BIOS_COUNTRY) = (uint8_t)ng->region;   /* 0 Japan, 1 USA, 2 Europe */
+    if (ngl_ftc1b) ftc1b_controller_setup();
     init_soft_dips();
     read_calendar();
     ng->z80_reset = false;
@@ -1352,6 +1989,7 @@ void hle_boot(void)
     read_calendar();
     cdda_mailbox_init();
     cd_ready();
+    cd_init_low_level();
     ng->z80_reset = false;
     sound_reset_z80();
     m68k_pulse_reset();
@@ -1382,5 +2020,6 @@ void hle_state(ngstate_t *s)
         ST_IO(s, mvs_slot_size);
         ST_IO(s, wd_lines);
         ST_IO(s, ngl_sram_locked);
+        if (ngl_ftc1b) ST_IO(s, ngl_ftc1b_ctrlsel);
     }
 }

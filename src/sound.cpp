@@ -37,12 +37,15 @@ static YmIf ymif;
 static ymfm::ym2610 *ym;
 static z80_t z80;
 static uint64_t pins;
-static bool nmi_pending;
+static bool nmi_pending;   /* a sound command is latched and not yet read (port $00) */
+static bool nmi_enabled;   /* NEO-ZMC/Z80 NMI gate: OUT $08 enables, OUT $18 disables, off after reset (MAME
+                              audio_cpu_enable_nmi_w, neogeodev wiki Z80 port map); a command that arrives while it
+                              is off stays pending and raises the NMI once the driver enables it */
 unsigned long snd_stat_cmd, snd_stat_ymw, snd_stat_nmi_ack;
 
 static uint32_t ym_rate;
 static int ym_div = 144;            /* YM cycles per sample */
-static double ym_acc;                 /* fraction of YM samples */
+static double ym_acc;                 /* YM clocks since the last sample (whole numbers) */
 static std::vector<int32_t> ym_buf;   /* stereo pairs (L,R) of this frame */
 static std::vector<int16_t> out_ring; /* finished 44.1 kHz samples */
 static size_t ring_r, ring_w;
@@ -69,9 +72,28 @@ extern "C" void sound_reset_z80(void)
     ng->z80_bank[0] = 0x1E; ng->z80_bank[1] = 0x0E; ng->z80_bank[2] = 0x06; ng->z80_bank[3] = 0x02;   /* linear initial mapping */
     pins = z80_reset(&z80);
     nmi_pending = false;
+    nmi_enabled = false;
     ng->sound_reply = 0;
 }
 
+/* 68000 writes of the current line, delivered at their Z80 cycle (68000 cycle / 3) while the Z80 runs the line
+   afterwards: two commands written a few hundred cycles apart keep that distance (Windjammers sends a prefix
+   and the effect 858 68000 cycles later and its NMI handler must have finished the first one). */
+static struct { int at; uint8_t cmd; } cmdq[16];
+static int ncmdq;
+
+extern "C" void sound_write_cmd_at(uint8_t cmd, int pos68k)
+{
+    if (ng->trace) port_log("snd cmd %02x (frame %llu line %d cycle %d)\n", cmd, (unsigned long long)ng->frame, ng->vpos, pos68k);
+    snd_stat_cmd++;
+    if (ncmdq == 16) { ng->sound_cmd = cmdq[0].cmd; nmi_pending = true; memmove(cmdq, cmdq + 1, sizeof cmdq[0] * 15); ncmdq--; }
+    int at = pos68k / 3;
+    cmdq[ncmdq].at = at < 0 ? 0 : at > Z80_CYC_PER_LINE - 1 ? Z80_CYC_PER_LINE - 1 : at;
+    cmdq[ncmdq].cmd = cmd;
+    ncmdq++;
+}
+
+/* BIOS HLE (no cycle position): at once */
 extern "C" void sound_write_cmd(uint8_t cmd)
 {
     cmd = music_command(cmd);   /* STUDIO: MP3 music replacement (music.c) */
@@ -124,28 +146,55 @@ static void io_write(uint8_t port, uint8_t v)
         else if (ngl_ym_write_hook) ngl_ym_write_hook((port >> 1) & 1, ym_latch[(port >> 1) & 1], v);
         ym->write(port & 3, v); snd_stat_ymw++; break;
     case 0x0C: ng->sound_reply = v; break;
+    case 0x00: ng->sound_cmd = 0; break;   /* clears the command latch */
     }
+    if ((port & 0x1C) == 0x08) nmi_enabled = true;
+    else if ((port & 0x1C) == 0x18) nmi_enabled = false;
 }
 
-static void ym_timers(int clocks)
+/* YM2610 timers A/B: they count without a pause, a reload starts from the overflow. Stepped with the Z80 (every
+   Z80 cycle = 2 YM clocks), so the timer interrupt reaches the Z80 at the right cycle and the period is not
+   rounded up to the stepping (stepping once per line made every period a multiple of 512 YM clocks: music too
+   slow). */
+static inline void ym_timers(int clocks)
 {
     for (int t = 0; t < 2; t++) {
         if (ymif.timer[t] < 0) continue;
         ymif.timer[t] -= clocks;
         if (ymif.timer[t] <= 0) {
+            int32_t over = ymif.timer[t];
             ymif.timer[t] = -1;
-            ymif.expire((uint32_t)t);   /* the engine may reset the timer */
+            ymif.expire((uint32_t)t);   /* the engine may reload the timer */
+            if (ymif.timer[t] > 0) ymif.timer[t] += over;
         }
+    }
+}
+
+/* two YM clocks (one Z80 cycle): timers, and a sample whenever one is complete, so register writes and the
+   timer B prescaler phase (ymfm counts it in samples) come at the right clock */
+static inline void ym_clock2(void)
+{
+    ym_timers(2);
+    ym_acc += 2;
+    if (ym_acc >= ym_div) {
+        ym_acc -= ym_div;
+        ymfm::ym2610::output_data o;
+        ym->generate(&o, 1);
+        ym_buf.push_back(o.data[0] + o.data[2] / 2);
+        ym_buf.push_back(o.data[1] + o.data[2] / 2);
     }
 }
 
 extern "C" void sound_run_line(void)
 {
     if (!ng->z80_reset) {
+        int qi = 0;
         for (int c = 0; c < Z80_CYC_PER_LINE; c++) {
-            if (nmi_pending) pins |= Z80_NMI; else pins &= ~Z80_NMI;
+            while (qi < ncmdq && cmdq[qi].at <= c) { ng->sound_cmd = cmdq[qi].cmd; nmi_pending = true; qi++; }
+            if (nmi_pending && nmi_enabled) pins |= Z80_NMI; else pins &= ~Z80_NMI;
             if (ymif.irq) pins |= Z80_INT; else pins &= ~Z80_INT;
             pins = z80_tick(&z80, pins);
+            ym_clock2();                             /* YM clock = 2 x Z80 clock */
             if (pins & Z80_MREQ) {
                 uint16_t a = Z80_GET_ADDR(pins);
                 if (ng->sys == SYS_AES) {
@@ -161,22 +210,14 @@ extern "C" void sound_run_line(void)
                 else if (pins & Z80_WR) { io_write(port, Z80_GET_DATA(pins)); }
             }
         }
+        for (; qi < ncmdq; qi++) { ng->sound_cmd = cmdq[qi].cmd; nmi_pending = true; }
         /* NMI is edge-triggered: release the pin after acceptance */
-        if (!nmi_pending) pins &= ~Z80_NMI;
+        if (!(nmi_pending && nmi_enabled)) pins &= ~Z80_NMI;
     }
-    ym_timers(Z80_CYC_PER_LINE * 2);                 /* YM clock = 2 x Z80 clock */
-
-    /* generate YM samples for this line */
-    ym_acc += (double)(Z80_CYC_PER_LINE * 2) / ym_div;
-    while (ym_acc >= 1.0) {
-        ymfm::ym2610::output_data o;
-        ym->generate(&o, 1);
-        int32_t l = o.data[0] + o.data[2] / 2;
-        int32_t r = o.data[1] + o.data[2] / 2;
-        ym_buf.push_back(l);
-        ym_buf.push_back(r);
-        ym_acc -= 1.0;
-    }
+    else for (int qi = 0; qi < ncmdq; qi++) { ng->sound_cmd = cmdq[qi].cmd; nmi_pending = true; }
+    ncmdq = 0;
+    if (ng->z80_reset) for (int c = 0; c < Z80_CYC_PER_LINE; c++) ym_clock2();   /* the YM runs on while the Z80
+                                                                                    is held in reset */
 }
 
 static void cdda_next(int32_t *l, int32_t *r)
@@ -246,6 +287,13 @@ extern "C" void sound_stats(void)
 {
     port_log("Sound: %lu commands, %lu NMI acknowledges, %lu YM writes, Z80 PC=%04x\n",
              snd_stat_cmd, snd_stat_nmi_ack, snd_stat_ymw, z80.pc);
+}
+
+/* optional tail (0.16): the NMI gate; older states had none and behaved as if it were always enabled */
+extern "C" void sound_state_tail(ngstate_t *s)
+{
+    if (!st_more(s)) { nmi_enabled = true; return; }
+    ST_IO(s, nmi_enabled);
 }
 
 /* save states: Z80, YM2610 (ymfm's own serialisation), timers, partial samples and the CD-DA buffer. Queued

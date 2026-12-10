@@ -68,7 +68,7 @@ target_compile_options(imgui PRIVATE -w)
 # --- Port ------------------------------------------------------------------
 add_executable(neogeo-launcher
   src/main.c src/bus68k.c src/hle_bios.c src/video.c src/disc.c src/cart.c src/cart_prot.c src/sound.cpp
-  src/recomp_rt.c src/savestate.c src/gui.cpp src/settings.cpp src/neoui.cpp src/controls_ui.cpp src/present.cpp
+  src/recomp_rt.c src/savestate.c src/gui.cpp src/settings.cpp src/neoui.cpp src/controls_ui.cpp src/present.cpp src/fullscreen.cpp
   src/platform.c third_party/neogeorecomp/src/cpu.c
   src/studio/mod_apply.c src/widescreen.c src/games/kof98.c src/games/kof94.c src/music.c src/hd.c)   # STUDIO: --mod, widescreen, MP3 music
 target_compile_definitions(neogeo-launcher PRIVATE NGL_VERSION="${NGL_VERSION}")
@@ -115,7 +115,7 @@ install(TARGETS neogeo-launcher m68krecomp RUNTIME DESTINATION bin)
 set(NGL_SHARE share/neogeo-launcher)
 install(DIRECTORY third_party/shaders/ DESTINATION ${NGL_SHARE}/shaders)
 install(FILES third_party/fonts/PressStart2P-Regular.ttf third_party/fonts/OFL.txt DESTINATION ${NGL_SHARE}/fonts)
-install(PROGRAMS tools/recomp_ngcd.py DESTINATION ${NGL_SHARE}/tools)
+install(PROGRAMS tools/recomp_ngcd.py tools/update_launcher.py DESTINATION ${NGL_SHARE}/tools)
 install(FILES src/recomp_rt.h DESTINATION ${NGL_SHARE}/src)
 install(DIRECTORY src/rt/ DESTINATION ${NGL_SHARE}/src/rt)
 install(DIRECTORY third_party/neogeorecomp/include/ DESTINATION ${NGL_SHARE}/third_party/neogeorecomp/include)

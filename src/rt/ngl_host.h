@@ -11,7 +11,7 @@
 #include <stdint.h>
 #include <neogeorecomp/cpu.h>
 
-#define NGL_HOST_VERSION 1
+#define NGL_HOST_VERSION 3   /* 2: exact 68000 timing (the translated code holds the cycle counts), 3: bus wait states */
 
 typedef struct {
     int version;

@@ -149,6 +149,7 @@ static void mark_label(uint32_t a) {
 }
 
 typedef struct { uint32_t seed; uint32_t *addrs; int n; } routine_t;
+#define ROUTINE_MAX 16384   /* NGL: instructions per emitted function (exact mode), see the split in generate() */
 static routine_t *s_rt;
 static int s_nrt, s_caprt;
 static uint32_t s_gen;
@@ -1110,6 +1111,28 @@ static int generate(const char *out, int nfiles, const char *name, int scan_poin
             after += (size_t)k;
         }
         fprintf(stderr, "[m68krecomp] partition: %zu -> %zu emitted instructions\n", before, after);
+
+        /* NGL: split oversized routines into functions of at most ROUTINE_MAX instructions. gcc's time grows
+         * much faster than linearly with the size of one function (labels, switch): Strikers 1945 Plus has a
+         * data table in bank 1 ($28FC98, words $54xx $6120, checked with REA/Rizin) reached through pointers
+         * from the P-ROM meant for another bank; it decodes as 108757 instructions and gcc did not finish in
+         * 30 minutes. Same semantics: in exact mode every instruction is a dispatch entry, and a branch or a
+         * fall-through into another part leaves through the dispatcher (as for code owned by another
+         * routine). The addresses are sorted, so each part is a contiguous slice. */
+        int nsplit = 0, nbig = s_nrt;
+        for (int i = 0; i < nbig; i++) {
+            if (s_rt[i].n <= ROUTINE_MAX) continue;
+            nsplit++;
+            for (int k = ROUTINE_MAX; k < s_rt[i].n; k += ROUTINE_MAX) {
+                if (s_nrt == s_caprt) { s_caprt *= 2; s_rt = (routine_t *)realloc(s_rt, (size_t)s_caprt * sizeof(routine_t)); }
+                routine_t part = { s_rt[i].addrs[k], s_rt[i].addrs + k,
+                                   s_rt[i].n - k < ROUTINE_MAX ? s_rt[i].n - k : ROUTINE_MAX };
+                for (int j = 0; j < part.n; j++) { int32_t *ow = owner_slot(part.addrs[j]); if (ow) *ow = s_nrt; }
+                s_rt[s_nrt++] = part;
+            }
+            s_rt[i].n = ROUTINE_MAX;
+        }
+        if (nsplit) fprintf(stderr, "[m68krecomp] %d routine(s) over %d instructions split\n", nsplit, ROUTINE_MAX);
     }
 
     size_t insns = 0;

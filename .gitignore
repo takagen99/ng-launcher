@@ -14,6 +14,7 @@ extracted/
 __pycache__/
 *.rom
 *.zip
+*.neo
 *.lo
 
 # studio: local packages, logs, mods and anything extracted from ROMs

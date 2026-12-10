@@ -12,7 +12,10 @@ int64_t  ng_cycles;
 int64_t  ng_next_event;
 uint64_t ng_icount;
 
+int ng_sr_written;   /* NGL: SR write seen (the dispatcher checks interrupts after it) */
+
 void ng_set_sr(uint16_t sr) {
+    ng_sr_written = 1;
     uint8_t s = (sr >> 13) & 1;
     if (s != CPU.s) {
         uint32_t t = CPU.a[7]; CPU.a[7] = CPU.osp; CPU.osp = t;
@@ -32,4 +35,5 @@ void ng_exception(int vector, uint32_t ret_pc) {
     ng_push16(old);
     CPU.pc = ng_r32((uint32_t)vector * 4);
     ng_cycles += 34;
+    ngl_refill(CPU.pc);   /* NGL: wait states of the 2 fetches at the handler (bus.h) */
 }

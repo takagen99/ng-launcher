@@ -1,7 +1,7 @@
 /* Library frontend (Dear ImGui + SDL2). Runs when neogeo-launcher is started without a game argument.
  *
  * - ROM folders from ~/.config/neogeo-launcher/launcher.ini are scanned for Neo Geo CD images (.chd/.cue)
- *   and cartridge sets (.zip, checked with cart_probe()).
+ *   and cartridge sets (.zip and .neo, checked with cart_probe()).
  * - Every game has a cache id (neogeo-launcher <game> --print-id, computed in the background and remembered
  *   in ~/.cache/neogeo-launcher/library_ids.tsv). The status comes from the cache directory:
  *   game.so = native, .running = translation in progress, otherwise the game runs in the interpreter.
@@ -14,6 +14,7 @@
 #include "imgui_impl_sdlrenderer2.h"
 #include <SDL.h>
 #include "settings.h"
+#include "fullscreen.h"
 #include "neoui.h"
 #include "controls_ui.h"
 
@@ -28,6 +29,7 @@
 #include <map>
 #include <memory>
 #include <functional>
+#include <filesystem>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -43,20 +45,35 @@
 
 extern "C" {
 const char *cart_title(const char *set, const char **year, const char **maker);
-bool cart_probe(const char *zip_path);
+const char *cart_canonical_set(const char *set);
+bool cart_probe(const char *path, bool *kizuna);
 int gui_main(const char *argv0);
-const char **ngl_translator_argv(const char *disc, bool learn, char buf[2][1100], const char *argv[8]);   /* main.c */
+const char **ngl_translator_argv(const char *disc, bool learn, const char *board, char buf[2][1100], const char *argv[8]);   /* main.c */
 }
 
 namespace {
 
 /* ---------- paths ---------------------------------------------------------- */
-std::string home() { return ngl::home_dir(); }
 std::string cache_dir() { return ngl::cache_dir(); }
 bool exists(const std::string &p) { return ngl::file_exists(p); }
 void mkdirs(const std::string &p) { ngl::make_dirs(p); }
 
 std::string g_exe;     /* this binary */
+
+/* AppImage runs the binary from a temporary mount. The user's launcher is the outer file. */
+std::string launcher_file()
+{
+#ifndef _WIN32
+    if (const char *image = getenv("APPIMAGE"); image && *image == '/') return image;
+#endif
+    return plat_exe_path();
+}
+
+std::string browser_start()
+{
+    auto dir = std::filesystem::u8path(launcher_file()).parent_path();
+    return dir.empty() ? std::string(plat_exe_dir()) : dir.generic_u8string();
+}
 
 /* problems the library runs into (id queries, translations) go to <cache>/launcher.log, so they can be
    checked afterwards - on Windows nobody sees the program's console output */
@@ -96,6 +113,11 @@ struct Game {
     Status status = Status::Unknown;
     bool favourite = false;   /* from the game settings */
     long long play_seconds = 0, last_played = 0;   /* from the play statistics */
+    int order = 0;            /* scan order (ROM folders in their order): the first copy of a game wins */
+    int four_player = -1;    /* Kizuna board variant, or -1 for games without a choice */
+    std::string key() const { return four_player == 1 ? path + "\t4p" : path; }
+    const char *board_arg() const { return four_player < 0 ? nullptr : four_player ? "--four-player" : "--two-player"; }
+    bool dup = false;         /* another copy of a game listed earlier (same cartridge set or CD id): hidden */
 };
 
 std::vector<Game> g_games;
@@ -119,6 +141,22 @@ std::string stem_of(const std::string &p)
     return d == std::string::npos ? b : b.substr(0, d);
 }
 
+std::string settings_name(const Game &g)
+{
+    if (g.four_player >= 0) return g.four_player ? "kizuna4way" : "kizuna";
+    return ngl::game_settings_name(g.path);
+}
+
+void set_cart_title(Game &g, const char *set)
+{
+    g.set = set;
+    const char *year = nullptr, *maker = nullptr;
+    const char *title = cart_title(set, &year, &maker);
+    g.title = title ? title : set;
+    if (year) g.year = year;
+    if (maker) g.maker = maker;
+}
+
 void scan_dir(const std::string &dir, int depth, std::vector<Game> &out)
 {
     DIR *d = opendir(dir.c_str());
@@ -135,15 +173,22 @@ void scan_dir(const std::string &dir, int depth, std::vector<Game> &out)
         if (x == "chd" || x == "cue") {
             g.sys = Sys::CD;
             g.title = stem_of(p);
-        } else if (x == "zip") {
-            if (!cart_probe(p.c_str())) continue;
+        } else if (x == "neo" || x == "zip") {
+            bool kizuna;
+            if (!cart_probe(p.c_str(), &kizuna)) continue;
             g.sys = Sys::AES;
-            g.set = stem_of(p);
-            const char *year = nullptr, *maker = nullptr;
-            const char *t = cart_title(g.set.c_str(), &year, &maker);
-            g.title = t ? t : g.set;
-            if (year) g.year = year;
-            if (maker) g.maker = maker;
+            if (kizuna) {
+                g.four_player = 0;
+                set_cart_title(g, "kizuna");
+                out.push_back(g);
+                g.four_player = 1;
+                set_cart_title(g, "kizuna4p");
+            } else if (x == "zip") {
+                std::string stem = stem_of(p);
+                const char *set = cart_canonical_set(stem.c_str());
+                if (!strcasecmp(set, "kizuna") || !strcasecmp(set, "kizuna4p")) g.title = stem;
+                else set_cart_title(g, set);
+            } else g.title = stem_of(p);
         } else continue;
         out.push_back(g);
     }
@@ -152,7 +197,7 @@ void scan_dir(const std::string &dir, int depth, std::vector<Game> &out)
 
 /* id cache: path \t size \t mtime \t id */
 std::map<std::string, std::string> g_idcache;
-std::string id_key(const Game &g) { return g.path + "\t" + std::to_string(g.size) + "\t" + std::to_string(g.mtime); }
+std::string id_key(const Game &g) { return g.key() + (g.four_player == 0 ? "\t2p" : "") + "\t" + std::to_string(g.size) + "\t" + std::to_string(g.mtime); }
 
 void load_idcache()
 {
@@ -180,10 +225,12 @@ void save_idcache()
     plat_rename(tmp.c_str(), p.c_str());
 }
 
+void mark_duplicates();
 void rescan()
 {
     std::vector<Game> v;
     for (auto &d : g_cfg.rom_dirs) scan_dir(d, 0, v);
+    for (size_t i = 0; i < v.size(); i++) v[i].order = (int)i;
     std::sort(v.begin(), v.end(), [](const Game &a, const Game &b) { return lower(a.title) < lower(b.title); });
     for (auto &g : v) {
         auto it = g_idcache.find(id_key(g));
@@ -191,6 +238,7 @@ void rescan()
     }
     std::lock_guard<std::mutex> lk(g_mx);
     g_games.swap(v);
+    mark_duplicates();
 }
 
 /* favourite flag and play statistics of every game (after a scan and when a game has ended) */
@@ -199,7 +247,7 @@ void refresh_meta()
     std::vector<std::string> names;
     {
         std::lock_guard<std::mutex> lk(g_mx);
-        for (auto &g : g_games) names.push_back(ngl::game_settings_name(g.path));
+        for (auto &g : g_games) names.push_back(settings_name(g));
     }
     std::vector<ngl::PlayStats> ps;
     std::vector<bool> fav;
@@ -217,9 +265,10 @@ std::atomic<bool> g_id_busy{false};
 std::atomic<bool> g_id_dirty{false};
 std::atomic<int> g_id_todo{0};
 
-std::string run_print_id(const std::string &path)
+std::string run_print_id(const Game &g)
 {
-    const char *argv[] = { g_exe.c_str(), path.c_str(), "--print-id", nullptr };
+    const auto &path = g.path;
+    const char *argv[] = { g_exe.c_str(), path.c_str(), "--print-id", g.board_arg(), nullptr };
     char *c = plat_capture(argv);
     if (!c) { launcher_log("id of %s: could not start %s (%s)", path.c_str(), g_exe.c_str(), plat_spawn_error()); return ""; }
     std::string out = c, raw = c;
@@ -243,10 +292,10 @@ void start_id_worker()
     std::thread([]() {
         do {
             g_id_again = false;
-            std::vector<std::pair<std::string, std::string>> todo;   /* key, path */
+            std::vector<Game> todo;
             {
                 std::lock_guard<std::mutex> lk(g_mx);
-                for (auto &g : g_games) if (g.id.empty()) todo.push_back({id_key(g), g.path});
+                for (auto &g : g_games) if (g.id.empty()) todo.push_back(g);
             }
             g_id_todo = (int)todo.size();
             std::mutex qm;
@@ -255,12 +304,13 @@ void start_id_worker()
                 for (;;) {
                     size_t i;
                     { std::lock_guard<std::mutex> lk(qm); if (next >= todo.size()) return; i = next++; }
-                    std::string id = run_print_id(todo[i].second);
+                    std::string id = run_print_id(todo[i]);
+                    std::string key = id_key(todo[i]);
                     std::lock_guard<std::mutex> lk(g_mx);
                     if (!id.empty()) {
-                        g_idcache[todo[i].first] = id;
+                        g_idcache[key] = id;
                         g_id_dirty = true;
-                        for (auto &g : g_games) if (g.path == todo[i].second) g.id = id;
+                        for (auto &g : g_games) if (id_key(g) == key) g.id = id;
                     }
                     g_id_todo--;
                 }
@@ -315,11 +365,11 @@ std::string translation_error(const std::string &dir)
     std::string tail(4096, 0);
     tail.resize(fread(&tail[0], 1, tail.size(), f));
     fclose(f);
-    if (tail.find("Done:") != std::string::npos)   /* translated, but the library is gone */
-        return exists(dir + "/game.so") ? "" : "game library missing - removed by a virus scanner?";
     while (!tail.empty() && isspace((unsigned char)tail.back())) tail.pop_back();
     size_t nl = tail.rfind('\n');
     std::string last = nl == std::string::npos ? tail : tail.substr(nl + 1);
+    if (last.rfind("Done:", 0) == 0)   /* translated, but the library is gone */
+        return exists(dir + "/game.so") ? "" : "game library missing - removed by a virus scanner?";
     return last.empty() ? "unknown error, see recomp.log" : last;
 }
 
@@ -341,7 +391,7 @@ void start_job(const Game &g)
     mkdirs(dir);
     char buf[2][1100];
     const char *targv[8];
-    if (!ngl_translator_argv(g.path.c_str(), false, buf, targv)) {
+    if (!ngl_translator_argv(g.path.c_str(), false, g.board_arg(), buf, targv)) {
         launcher_log("translation of %s: translator script not found next to %s", g.path.c_str(), g_exe.c_str());
         return;
     }
@@ -371,7 +421,7 @@ void start_job(const Game &g)
         return;
     }
     launcher_log("translation of %s started (log: %s)", g.path.c_str(), logp.c_str());
-    g_job_path = g.path;
+    g_job_path = g.key();
 }
 
 void poll_jobs()
@@ -386,7 +436,7 @@ void poll_jobs()
     std::string p = g_queue.front();
     std::lock_guard<std::mutex> lk(g_mx);
     for (auto &g : g_games)
-        if (g.path == p) {
+        if (g.key() == p) {
             if (g.id.empty()) return;          /* wait for the id */
             g_queue.pop_front();
             if (!exists(game_cache(g) + "/game.so")) start_job(g);
@@ -406,14 +456,31 @@ void enqueue(const std::string &path)
     if (std::find(g_queue.begin(), g_queue.end(), path) == g_queue.end()) g_queue.push_back(path);
 }
 
+/* the same game in several files (cartridge set in two folders, a CD as CHD and CUE): one entry, the copy
+   found first; the others are hidden. CDs are compared once their id is known. Called with g_mx held. */
+void mark_duplicates()
+{
+    std::map<std::string, int> first;   /* key -> lowest scan order */
+    /* ZIPs by set name (clones may share a P-ROM), .neo files and CDs by id once it is known */
+    auto key = [](const Game &g) { return g.sys == Sys::AES && !g.set.empty() ? "set:" + lower(g.set) : g.id.empty() ? "" : (g.sys == Sys::CD ? "cd:" : "neo:") + g.id; };
+    for (auto &g : g_games) {
+        std::string k = key(g);
+        if (k.empty()) continue;
+        auto it = first.find(k);
+        if (it == first.end() || g.order < it->second) first[k] = g.order;
+    }
+    for (auto &g : g_games) { std::string k = key(g); g.dup = !k.empty() && first[k] != g.order; }
+}
+
 void refresh_status()
 {
     std::lock_guard<std::mutex> lk(g_mx);
+    mark_duplicates();
     for (auto &g : g_games) {
         if (g.id.empty()) { g.status = Status::Unknown; continue; }
         std::string d = game_cache(g);
-        if (g.path == g_job_path || lock_active(d)) g.status = Status::Translating;
-        else if (std::find(g_queue.begin(), g_queue.end(), g.path) != g_queue.end()) g.status = Status::Queued;
+        if (g.key() == g_job_path || lock_active(d)) g.status = Status::Translating;
+        else if (std::find(g_queue.begin(), g_queue.end(), g.key()) != g_queue.end()) g.status = Status::Queued;
         else if (exists(d + "/game.so") && !exists(d + "/game.so.load_error")) g.status = Status::Native;
         else if (!translation_error(d).empty()) g.status = Status::Failed;
         else g.status = Status::Interpreter;
@@ -422,7 +489,6 @@ void refresh_status()
 
 /* ---------- per-game settings (settings.h) ---------------------------------- */
 using ngl::GameSettings;
-std::string settings_name(const Game &g) { return ngl::game_settings_name(g.path); }
 GameSettings load_game_settings(const Game &g) { return ngl::load_game_settings(settings_name(g)); }
 void save_game_settings(const Game &g, const GameSettings &gs) { ngl::save_game_settings(settings_name(g), g.title, gs); }
 
@@ -435,7 +501,7 @@ DipInfo read_dips(const Game &g, int region)
 {
     DipInfo di;
     static const char *rn[] = { "jp", "us", "eu" };
-    const char *argv[] = { g_exe.c_str(), g.path.c_str(), "--print-dips", "--region", rn[region], nullptr };
+    const char *argv[] = { g_exe.c_str(), g.path.c_str(), "--print-dips", "--region", rn[region], g.board_arg(), nullptr };
     char *out = plat_capture(argv);
     if (!out) return di;
     char *save = nullptr;
@@ -473,15 +539,17 @@ void launch(const Game &g, bool interpreter)
     std::vector<std::string> args = { g_exe, g.path, "--scale", std::to_string(g_cfg.scale) };
     if (g_cfg.fullscreen) args.push_back("--fullscreen");
     if (interpreter) args.push_back("--interpreter");
+    if (const char *board = g.board_arg()) args.push_back(board);
     std::vector<const char *> av;
     for (auto &a : args) av.push_back(a.c_str());
     av.push_back(nullptr);
-    g_game = plat_spawn(av.data(), nullptr, 0);
+    g_game = plat_spawn(av.data(), nullptr, PLAT_GAME_WINDOW);
+    if (!g_game) launcher_log("play %s: %s", g.path.c_str(), plat_spawn_error());
 }
 
 /* ---------- UI (neoui.h): gamepad/keyboard only, Neo Geo look ---------------------------------------
  *   game list: Up/Down select, Left/Right previous/next first letter, LB/RB page, A play, Y game options,
- *   X filter, Start (Esc) main menu: translate all, settings, rescan, quit */
+ *   Select filter, LB/RB letter, LT/RT page, Start (Esc) main menu */
 using neoui::Row;
 using neoui::Page;
 using neoui::upper;
@@ -489,6 +557,12 @@ neoui::Menu ui;
 SDL_Window *g_win = nullptr;
 std::vector<SDL_GameController *> g_pads;
 bool g_quit = false;
+
+void apply_library_fullscreen()
+{
+    if (const char *message = set_window_fullscreen(g_win, g_cfg.fullscreen, g_cfg.exclusive_fullscreen))
+        ui.say(message);
+}
 
 enum Filter { F_ALL, F_FAVOURITES, F_RECENT, F_CD, F_AES, F_NATIVE, F_NOT_NATIVE, F_COUNT };
 int g_filter = F_ALL;
@@ -520,6 +594,7 @@ ImU32 status_col(Status s)
 
 bool matches(const Game &g)
 {
+    if (g.dup) return false;
     switch (g_filter) {
     case F_FAVOURITES: return g.favourite;
     case F_RECENT: return g.last_played > 0;
@@ -543,7 +618,7 @@ std::vector<int> visible_games()
 Game game_copy(const std::string &path)
 {
     std::lock_guard<std::mutex> lk(g_mx);
-    for (auto &g : g_games) if (g.path == path) return g;
+    for (auto &g : g_games) if (g.key() == path) return g;
     return Game();
 }
 std::string selected_path()
@@ -559,10 +634,9 @@ std::string selected_path()
 void play(const std::string &path, bool interpreter);
 std::string fit_title(const std::string &path) { return upper(game_copy(path).title); }
 
-/* folder browser for ROM folders and the shader folder: rows "USE THIS FOLDER", "..", subfolders */
+/* Shared folder browser for ROM and custom shader directories. */
 void folder_browser(const std::string &dir, std::function<void(const std::string &)> chosen)
 {
-    auto subs = std::make_shared<std::vector<std::string>>();
 #ifdef _WIN32
     if (dir.empty()) {                         /* Windows: "" = the list of drives */
         char drives[32];
@@ -578,35 +652,40 @@ void folder_browser(const std::string &dir, std::function<void(const std::string
         return;
     }
 #endif
-    if (DIR *d = opendir(dir.c_str())) {
-        while (dirent *e = readdir(d)) {
-            if (e->d_name[0] == '.') continue;
-            struct stat st;
-            if (!stat((dir + "/" + e->d_name).c_str(), &st) && S_ISDIR(st.st_mode)) subs->push_back(e->d_name);
-        }
-        closedir(d);
+    auto subs = std::make_shared<std::vector<std::string>>();
+    namespace fs = std::filesystem;
+    std::error_code error;
+    for (fs::directory_iterator it(fs::u8path(dir), error), end; !error && it != end; it.increment(error)) {
+        std::string name = it->path().filename().u8string();
+        std::error_code entry_error;
+        if (!name.empty() && name.front() != '.' && it->is_directory(entry_error)) subs->push_back(name);
     }
     std::sort(subs->begin(), subs->end(), [](const std::string &a, const std::string &b) { return strcasecmp(a.c_str(), b.c_str()) < 0; });
     ui.push("SELECT FOLDER", [dir, subs, chosen]() {
         std::vector<Row> rows;
         rows.push_back(neoui::action("USE THIS FOLDER", [dir, chosen]() { chosen(dir); }, dir));
-        bool root = dir == "/" || (dir.size() == 3 && dir[1] == ':');   /* "/" or "C:/" */
-        if (!root || dir != "/") {
-            std::string d = dir.size() > 1 && dir.back() == '/' ? dir.substr(0, dir.size() - 1) : dir;
-            std::string up = root ? std::string() : d.substr(0, d.rfind('/'));   /* "" = drive list (Windows) */
-            if (!root && (up.empty() || up.back() == ':')) up += "/";
-            rows.push_back(neoui::action(".. (PARENT FOLDER)", [up, chosen]() { ui.pop(); folder_browser(up, chosen); },
-                                         up.empty() ? "DRIVES" : up));
-        }
+#ifdef _WIN32
+        rows.push_back(neoui::page_row("DRIVES", [chosen]() { folder_browser("", chosen); }, "browse another drive"));
+#endif
+        std::string up = fs::u8path(dir).parent_path().generic_u8string();
+        if (!up.empty() && up != dir)
+            rows.push_back(neoui::action(".. (PARENT FOLDER)", [up, chosen]() { ui.pop(); folder_browser(up, chosen); }, up));
         for (auto &s : *subs) {
             std::string sub = dir.back() == '/' ? dir + s : dir + "/" + s;
             rows.push_back(neoui::page_row(upper(s) + "/", [sub, chosen]() { folder_browser(sub, chosen); }, sub));
         }
         return rows;
-    }, nullptr, "A:OPEN/USE  B:BACK", [dir]() { return std::string(); });
+    }, nullptr, "A:OPEN/USE  B:BACK", [dir]() { return dir; });
 }
 
 void pop_to(size_t depth) { while (ui.pages.size() > depth) ui.pages.pop_back(); }
+
+std::string library_pad_name(int player)
+{
+    if (player >= (int)g_pads.size()) return "";
+    const char *name = SDL_GameControllerName(g_pads[(size_t)player]);
+    return name ? name : "GAMEPAD";
+}
 
 void settings_page()
 {
@@ -633,13 +712,13 @@ void settings_page()
         }
         rows.push_back(neoui::action("ADD FOLDER", []() {
             size_t depth = ui.pages.size();
-            folder_browser(ngl::home_dir(), [depth](const std::string &d) {
+            folder_browser(browser_start(), [depth](const std::string &d) {
                 if (std::find(g_cfg.rom_dirs.begin(), g_cfg.rom_dirs.end(), d) == g_cfg.rom_dirs.end()) g_cfg.rom_dirs.push_back(d);
                 save_settings(); rescan(); refresh_meta(); start_id_worker();
                 pop_to(depth);
                 ui.say("FOLDER ADDED: " + d);
             });
-        }, "CD images (.chd, .cue) and cartridge sets (.zip, MAME/FBNeo naming)"));
+        }, "CD images (.chd, .cue), cartridge sets (.zip, MAME/FBNeo naming) and .neo files"));
         rows.push_back(neoui::header("GAMES"));
         rows.push_back(neoui::choice("DEFAULT REGION", { "JAPAN", "USA", "EUROPE" }, []() { return g_cfg.region; },
                                      [](int v) { g_cfg.region = v; save_settings(); }, "language, texts and censorship; per game in the game options"));
@@ -649,31 +728,148 @@ void settings_page()
         rows.push_back(neoui::choice("FREE PLAY (ARCADE)", { "OFF", "ON" }, []() { return g_cfg.free_play ? 1 : 0; },
                                      [](int v) { g_cfg.free_play = v != 0; save_settings(); },
                                      "on: START begins a game; off: insert coins first (COIN, or SELECT)"));
+        rows.push_back(neoui::choice("AUTO-LOAD LAST SAVE STATE", { "OFF", "ON" },
+                                     []() { return g_cfg.auto_load_state ? 1 : 0; },
+                                     [](int v) { g_cfg.auto_load_state = v != 0; save_settings(); },
+                                     "resume from the newest usable save state when starting a game"));
         rows.push_back(neoui::number("WINDOW SCALE", []() { return std::to_string(g_cfg.scale) + "X"; },
                                      [](int d) { g_cfg.scale = std::clamp(g_cfg.scale + d, 1, 8); save_settings(); }));
+        rows.push_back(neoui::choice("PICTURE WIDTH", { "AUTO", "304 PIXELS", "320 PIXELS" },
+                                     []() { return g_cfg.picture_width; },
+                                     [](int v) { g_cfg.picture_width = v; save_settings(); }));
         rows.push_back(neoui::choice("START FULLSCREEN", { "OFF", "ON" }, []() { return g_cfg.fullscreen ? 1 : 0; },
                                      [](int v) {
                                          g_cfg.fullscreen = v != 0; save_settings();
-                                         SDL_SetWindowFullscreen(g_win, g_cfg.fullscreen ? SDL_WINDOW_FULLSCREEN_DESKTOP : 0);
+                                         apply_library_fullscreen();
                                      }, "library and games; also in the in-game menu"));
+        rows.push_back(neoui::choice("FULLSCREEN MODE", { "BORDERLESS", "EXCLUSIVE" },
+                                     []() { return g_cfg.exclusive_fullscreen ? 1 : 0; },
+                                     [](int v) {
+                                         g_cfg.exclusive_fullscreen = v != 0;
+                                         save_settings();
+                                         if (g_cfg.fullscreen) apply_library_fullscreen();
+                                     }, "shared by the library and games"));
         rows.push_back(neoui::page_row("CONTROLS", []() {
-            controls::open(ui, g_cfg.input, []() { save_settings(); }, [](int p) {
-                return p < (int)g_pads.size() ? std::string(SDL_GameControllerName(g_pads[(size_t)p]) ?: "GAMEPAD") : std::string();
-            });
-        }, "keys and gamepad buttons of both players"));
+            controls::open(ui, g_cfg.input, []() { save_settings(); }, library_pad_name);
+        }, "keyboard and gamepad bindings"));
         rows.push_back(neoui::choice("TEXT SIZE", { "SMALL", "MEDIUM", "LARGE" }, []() { return g_cfg.text_size; },
                                      [](int v) { g_cfg.text_size = v; save_settings(); },
                                      "size of the library text; smaller fits more games and longer titles"));
         rows.push_back(neoui::page_row("MY PRESETS FOLDER", []() {
             size_t depth = ui.pages.size();
-            std::string start = exists(g_cfg.shader_dir) ? g_cfg.shader_dir : ngl::home_dir();
-            folder_browser(start, [depth](const std::string &d) {
+            folder_browser(browser_start(), [depth](const std::string &d) {
                 g_cfg.shader_dir = d; save_settings(); pop_to(depth); ui.say("PRESET FOLDER SET");
             });
         }, "optional, next to the bundled Sonkun and guest presets (chosen in the in-game menu)", true,
            []() { std::string d = g_cfg.shader_dir; return d.empty() ? std::string("NONE") : upper(d.substr(d.rfind('/') + 1)); }));
         if (!g_cfg.shader_dir.empty())
             rows.push_back(neoui::action("CLEAR MY PRESETS FOLDER", []() { g_cfg.shader_dir.clear(); save_settings(); }));
+        return rows;
+    });
+}
+
+plat_proc *update_job = nullptr;
+bool update_installing = false;
+std::string update_version, update_status;
+
+std::string update_helper()
+{
+#ifdef _WIN32
+    return std::string(plat_exe_dir()) + "/tools/update_launcher.py";
+#else
+    if (!getenv("APPIMAGE")) return "";
+    return std::string(plat_exe_dir()) + "/../share/neogeo-launcher/tools/update_launcher.py";
+#endif
+}
+
+std::string update_result_path() { return cache_dir() + "/update-result.txt"; }
+
+std::string read_update_line(const std::string &path)
+{
+    FILE *f = plat_fopen(path.c_str(), "rb");
+    if (!f) return "";
+    char line[1024] = {};
+    if (fgets(line, sizeof line, f)) line[strcspn(line, "\r\n")] = 0;
+    fclose(f);
+    return line;
+}
+
+std::string update_request_path()
+{
+    return cache_dir() + "/update-" + std::to_string(getpid()) + ".log";
+}
+
+void start_update(bool install)
+{
+    if (update_job) return;
+    if (install && (g_job || !g_queue.empty() || any_running_lock() || g_id_todo > 0)) {
+        update_status = "WAIT FOR CHECKING AND TRANSLATION TO FINISH";
+        return;
+    }
+#ifdef _WIN32
+    std::string python = std::string(plat_exe_dir()) + "/python/python.exe";
+#else
+    std::string python = "python3";
+#endif
+    std::string helper = update_helper(), file = launcher_file(), log = update_request_path();
+    std::string pid = std::to_string(getpid()), result = update_result_path();
+    std::vector<const char *> args{python.c_str(), "-I", helper.c_str(), install ? "prepare" : "check",
+                                   file.c_str(), NGL_VERSION};
+    if (install) args.insert(args.end(), {update_version.c_str(), pid.c_str(), result.c_str()});
+    args.push_back(nullptr);
+    mkdirs(cache_dir());
+    update_job = plat_spawn(args.data(), log.c_str(), PLAT_DETACH | PLAT_NO_WINDOW);
+    update_installing = install && update_job;
+    if (!install) update_version.clear();
+    update_status = !update_job ? "COULD NOT START THE UPDATER" : install ? "DOWNLOADING UPDATE" : "CHECKING FOR UPDATES";
+}
+
+bool poll_update()
+{
+    int code;
+    if (!update_job || !plat_poll(update_job, &code)) return false;
+    plat_free(update_job);
+    update_job = nullptr;
+    update_installing = false;
+    std::string output = read_update_line(update_request_path());
+    if (!code && output == "STAGED") {
+        g_quit = true;
+    } else if (!code && output == "CURRENT") {
+        update_status = "YOU HAVE THE LATEST RELEASE";
+    } else if (!code && output.rfind("AVAILABLE ", 0) == 0) {
+        update_version = output.substr(10);
+        update_status = "UPDATE AVAILABLE";
+    } else if (output.rfind("ERROR ", 0) == 0) {
+        update_status = output.substr(6);
+    } else {
+        update_status = "UPDATE FAILED. SEE " + update_request_path();
+    }
+    return true;
+}
+
+void updates_page()
+{
+    if (update_status.empty()) {
+        std::string result = read_update_line(update_result_path());
+        if (result.rfind("INSTALLED ", 0) == 0) update_status = "INSTALLED VERSION " + result.substr(10);
+        if (result.rfind("ERROR ", 0) == 0) update_status = result.substr(6);
+    }
+    ui.push("UPDATES", []() {
+        std::vector<Row> rows{neoui::info("CURRENT VERSION", NGL_VERSION)};
+        const auto helper = update_helper();
+        std::error_code error;
+        if (helper.empty() || !std::filesystem::is_regular_file(std::filesystem::u8path(helper), error)) {
+            rows.push_back(neoui::header("USE AN APPIMAGE OR PORTABLE WINDOWS PACKAGE TO UPDATE"));
+            return rows;
+        }
+        rows.push_back(neoui::action("CHECK FOR UPDATES", []() { start_update(false); },
+                                     "checks GitHub for a newer stable release", !update_job));
+        if (!update_version.empty()) {
+            rows.push_back(neoui::info("AVAILABLE VERSION", update_version));
+            rows.push_back(neoui::action("INSTALL AND RESTART", []() { start_update(true); },
+                                         "downloads and installs the release in place", !update_job));
+        }
+        if (!update_status.empty()) rows.push_back(neoui::header(update_status));
         return rows;
     });
 }
@@ -685,11 +881,12 @@ void main_menu_page()
         rows.push_back(neoui::action("BACK TO THE GAMES", []() { ui.pop(); }));
         rows.push_back(neoui::action("TRANSLATE ALL GAMES", []() {
             std::vector<std::string> paths;
-            { std::lock_guard<std::mutex> lk(g_mx); for (auto &g : g_games) if (g.status == Status::Interpreter || g.status == Status::Unknown || g.status == Status::Failed) paths.push_back(g.path); }
+            { std::lock_guard<std::mutex> lk(g_mx); for (auto &g : g_games) if (!g.dup && (g.status == Status::Interpreter || g.status == Status::Unknown || g.status == Status::Failed)) paths.push_back(g.key()); }
             for (auto &p : paths) enqueue(p);
             ui.say(std::to_string(paths.size()) + " GAMES QUEUED");
         }, "every game without a native library, one at a time"));
         rows.push_back(neoui::page_row("SETTINGS", []() { settings_page(); }));
+        rows.push_back(neoui::page_row("UPDATES", []() { updates_page(); }));
         rows.push_back(neoui::action("RESCAN FOLDERS", []() { rescan(); refresh_meta(); start_id_worker(); ui.say("FOLDERS SCANNED"); }));
         rows.push_back(neoui::action("QUIT LAUNCHER", []() { g_quit = true; }, "running translations continue in the background"));
         return rows;
@@ -709,9 +906,20 @@ void game_settings_page(const std::string &path)
         std::vector<Row> rows;
         rows.push_back(neoui::choice("REGION", { "DEFAULT", "JAPAN", "USA", "EUROPE" }, [gs]() { return gs->region + 1; },
                                      [g, gs](int v) { gs->region = v - 1; save_game_settings(g, *gs); }, "language, texts and censorship"));
-        if (g.sys == Sys::AES)
-            rows.push_back(neoui::choice("SYSTEM", { "DEFAULT", "HOME (AES)", "ARCADE (MVS)" }, [gs]() { return gs->system + 1; },
-                                         [g, gs](int v) { gs->system = v - 1; save_game_settings(g, *gs); },
+        rows.push_back(neoui::choice("PICTURE WIDTH", { "GLOBAL", "AUTO", "304 PIXELS", "320 PIXELS" },
+                                     [gs]() { return gs->picture_width + 1; },
+                                     [g, gs](int v) { gs->picture_width = v - 1; save_game_settings(g, *gs); }));
+        rows.push_back(neoui::choice("CPU SPEED", ngl::cpu_speed_names(), [gs]() { return ngl::cpu_speed_index(gs->cpu_speed); },
+                                     [g, gs](int v) { gs->cpu_speed = ngl::cpu_speed_values()[(size_t)v]; save_game_settings(g, *gs); },
+                                     "overclock against slowdown; not as on the hardware"));
+        if (g.four_player == 1)
+            rows.push_back(neoui::info("SYSTEM", "ARCADE (4 PLAYERS)"));
+        else if (g.sys == Sys::AES)
+            /* shown: the game's own choice, else the launcher setting; a choice equal to the launcher setting is
+               not stored, so the game keeps following it */
+            rows.push_back(neoui::choice("SYSTEM", { "HOME (AES)", "ARCADE (MVS)" },
+                                         [gs]() { return gs->system >= 0 ? gs->system : (g_cfg.mvs ? 1 : 0); },
+                                         [g, gs](int v) { gs->system = v == (g_cfg.mvs ? 1 : 0) ? -1 : v; save_game_settings(g, *gs); },
                                          "home console or arcade board (coins, credits, attract mode)"));
         if (di->opts.empty() && di->counts.empty()) rows.push_back(neoui::header("NO SOFT DIP SETTINGS"));
         for (auto &c : di->counts) {
@@ -737,6 +945,7 @@ void game_settings_page(const std::string &path)
         }
         rows.push_back(neoui::action("RESET TO DEFAULTS", [g, gs]() {
             GameSettings fresh; fresh.favourite = gs->favourite; fresh.shader_mode = gs->shader_mode; fresh.shader = gs->shader; fresh.shader_params = gs->shader_params;
+            fresh.input = gs->input;
             *gs = fresh; save_game_settings(g, *gs);
         }));
         return rows;
@@ -774,15 +983,21 @@ void game_options_page(const std::string &path)
         Game g = game_copy(path);
         std::vector<Row> rows;
         rows.push_back(neoui::action("PLAY", [path]() { play(path, false); }));
-        rows.push_back(neoui::page_row("GAME SETTINGS", [path]() { game_settings_page(path); }, "region, system and soft DIPs"));
+        rows.push_back(neoui::page_row("GAME SETTINGS", [path]() { game_settings_page(path); }, "region, system, CPU speed and soft DIPs"));
+        rows.push_back(neoui::page_row("CONTROLS", [g]() {
+            auto settings = std::make_shared<GameSettings>(load_game_settings(g));
+            controls::open_game(ui, g_cfg.input, settings->input, [g, settings]() {
+                ngl::save_game_controls(settings_name(g), g.title, settings->input);
+            }, library_pad_name);
+        }, "keyboard and gamepad bindings for this game"));
         rows.push_back(neoui::choice("FAVOURITE", { "NO", "YES" }, [g]() { return g.favourite ? 1 : 0; }, [path](int v) {
             Game gg = game_copy(path);
             GameSettings gs = load_game_settings(gg);
             gs.favourite = v != 0;
             save_game_settings(gg, gs);
             std::lock_guard<std::mutex> lk(g_mx);
-            for (auto &x : g_games) if (x.path == path) x.favourite = gs.favourite;
-        }, "favourites have their own filter (X) and a * in the list"));
+            for (auto &x : g_games) if (x.key() == path) x.favourite = gs.favourite;
+        }, "favourites have their own filter (Select) and a * in the list"));
         if (g.status == Status::Interpreter || g.status == Status::Unknown || g.status == Status::Failed)
             rows.push_back(neoui::action(g.status == Status::Failed ? "TRANSLATE AGAIN" : "TRANSLATE NOW",
                                          [path]() { enqueue(path); ui.say("QUEUED"); },
@@ -815,9 +1030,13 @@ void game_options_page(const std::string &path)
         st.value_col = status_col(g.status);
         rows.push_back(st);
         if (g.status == Status::Failed && !g.id.empty()) {
-            Row er = neoui::info("ERROR", upper(translation_error(game_cache(g))));
+            std::string dir = game_cache(g);
+            std::string log = dir + "/recomp.log";
+            Row er = neoui::action("ERROR", [log]() {
+                ui.say(SDL_SetClipboardText(log.c_str()) == 0 ? "LOG PATH COPIED" : "COULD NOT COPY LOG PATH");
+            }, "A: copy log path. " + log);
+            er.value = [message = upper(translation_error(dir))]() { return message; };
             er.value_col = neoui::COL_RED;
-            er.desc = "details: " + game_cache(g) + "/recomp.log";
             rows.push_back(er);
         }
         rows.push_back(neoui::info("SYSTEM", g.sys == Sys::CD ? "NEO GEO CD" : "AES/MVS CARTRIDGE"));
@@ -862,7 +1081,7 @@ void games_page()
             r.value = [sys, st]() { return sys + st; };
             r.value_col = status_col(g.status);
             r.desc = g.path;
-            std::string p = g.path;
+            std::string p = g.key();
             r.activate = [p]() { play(p, false); };
             rows.push_back(r);
         }
@@ -892,13 +1111,21 @@ void games_page()
             pg.sel = i;
             return true;
         }
-        case neoui::K_X: g_filter = (g_filter + 1) % F_COUNT; pg.sel = 0; pg.top = 0; return true;
+        case neoui::K_LT: case neoui::K_RT: {
+            if (v.empty() || sel < 0) return true;
+            int step = key == neoui::K_LT ? -pg.visible : pg.visible;
+            int last = (int)v.size() - 1;
+            pg.sel = std::clamp(sel + step, 0, last);
+            pg.top = std::clamp(pg.top + step, 0, std::max(0, last + 1 - pg.visible));
+            return true;
+        }
+        case neoui::K_SELECT: g_filter = (g_filter + 1) % F_COUNT; pg.sel = 0; pg.top = 0; return true;
         case neoui::K_Y: { std::string p = selected_path(); if (!p.empty()) game_options_page(p); return true; }
         case neoui::K_START: main_menu_page(); return true;
         case neoui::K_BACK: main_menu_page(); return true;
         default: return false;
         }
-    }, "A:PLAY Y/>:OPTIONS X:FILTER LB/RB:LETTER", []() {
+    }, "A:PLAY Y:OPTIONS SEL:FILTER LB/RB:LETTER LT/RT:PAGE", []() {
         std::vector<int> v = visible_games();
         return std::string(filter_names[g_filter]) + " " + std::to_string(v.size());
     });
@@ -909,8 +1136,8 @@ std::string status_line()
     int total, native = 0;
     {
         std::lock_guard<std::mutex> lk(g_mx);
-        total = (int)g_games.size();
-        for (auto &g : g_games) native += g.status == Status::Native;
+        total = 0;
+        for (auto &g : g_games) if (!g.dup) total++, native += g.status == Status::Native;
     }
     std::string s = std::to_string(total) + " GAMES  " + std::to_string(native) + " NATIVE";
     if (g_id_todo > 0) s += "  CHECKING " + std::to_string((int)g_id_todo);
@@ -921,7 +1148,7 @@ std::string status_line()
     return s;
 }
 
-void draw_ui()
+void draw_ui(Uint32 *redraw_in_ms)
 {
     ImGuiViewport *vp = ImGui::GetMainViewport();
     ImDrawList *dl = ImGui::GetBackgroundDrawList();
@@ -932,15 +1159,23 @@ void draw_ui()
     st.max_cols = 72;
     st.text_size = g_cfg.text_size;
     st.help = "A:OK  B:BACK  <>:CHANGE";
-    ui.draw(dl, vp->Pos, vp->Size, st);
+    ui.draw(dl, vp->Pos, vp->Size, st, redraw_in_ms);
 }
 
 void play(const std::string &path, bool interpreter)
 {
     Game g = game_copy(path);
     if (g.path.empty()) return;
+    /* Release the display before starting the child. Keep the library visible for the focus handoff. */
+    bool released = (SDL_GetWindowFlags(g_win) & SDL_WINDOW_FULLSCREEN_DESKTOP) == SDL_WINDOW_FULLSCREEN;
+    if (released) {
+        if (const char *message = set_window_fullscreen(g_win, false, false)) { ui.say(message); return; }
+    }
     launch(g, interpreter);
-    SDL_HideWindow(g_win);
+    if (!g_game && released) apply_library_fullscreen();
+#ifndef _WIN32
+    if (g_game) SDL_HideWindow(g_win);
+#endif
 }
 
 } // namespace
@@ -966,11 +1201,10 @@ int gui_main(const char *argv0)
     if (const char *sz = getenv("NGL_GUI_SIZE")) sscanf(sz, "%dx%d", &win_w, &win_h);   /* test: window size */
     SDL_Window *win = SDL_CreateWindow("Neo Geo Launcher", SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED, win_w, win_h,
                                        SDL_WINDOW_RESIZABLE | SDL_WINDOW_ALLOW_HIGHDPI |
-                                       (g_cfg.fullscreen ? SDL_WINDOW_FULLSCREEN_DESKTOP : 0));
+                                       (g_cfg.fullscreen && !g_cfg.exclusive_fullscreen ? SDL_WINDOW_FULLSCREEN_DESKTOP : 0));
     if (!win) { fprintf(stderr, "SDL_CreateWindow: %s\n", SDL_GetError()); return 1; }
     g_win = win;
-    /* Wayland compositors may ignore the creation flag: set it again once the window exists */
-    if (g_cfg.fullscreen) SDL_SetWindowFullscreen(win, SDL_WINDOW_FULLSCREEN_DESKTOP);
+    if (g_cfg.fullscreen) apply_library_fullscreen();
     SDL_Renderer *ren = SDL_CreateRenderer(win, -1, SDL_RENDERER_PRESENTVSYNC | SDL_RENDERER_ACCELERATED);
     if (!ren) { fprintf(stderr, "SDL_CreateRenderer: %s\n", SDL_GetError()); return 1; }
 
@@ -980,6 +1214,7 @@ int gui_main(const char *argv0)
     io.IniFilename = nullptr;
     neoui::load_font(plat_exe_dir());
     ImGui_ImplSDL2_InitForSDLRenderer(win, ren);
+    ImGui::GetIO().ConfigFlags |= ImGuiConfigFlags_NoMouseCursorChange;   /* the pointer is ours (hidden in fullscreen) */
     ImGui_ImplSDLRenderer2_Init(ren);
 
     bool done = false;
@@ -990,7 +1225,7 @@ int gui_main(const char *argv0)
     games_page();
     if (const char *t = getenv("NGL_GUI_TEST_SETTINGS")) {                     /* test: open game settings */
         std::string found;
-        { std::lock_guard<std::mutex> lk(g_mx); for (auto &g : g_games) if (g.path.find(t) != std::string::npos) { found = g.path; break; } }
+        { std::lock_guard<std::mutex> lk(g_mx); for (auto &g : g_games) if (g.path.find(t) != std::string::npos) { found = g.key(); break; } }
         if (!found.empty()) game_settings_page(found);
     }
     if (const char *keys = getenv("NGL_GUI_KEYS"))   /* test: menu input (neoui::Key codes as letters a=1...); queued events:
@@ -1012,32 +1247,62 @@ int gui_main(const char *argv0)
     int shot_after = 2000;
     Uint32 shot_t0 = SDL_GetTicks();
     if (shot && strchr(shot, '@')) { shot_after = atoi(strchr(shot, '@') + 1); shot_path.resize(shot_path.find('@')); }
+    bool redraw = true;
+    Uint32 drawn_at = shot_t0 - 16, redraw_in_ms = 1000, drawn_revision = 0;
     while (!done) {
         SDL_Event e;
+        {   /* no mouse input in the launcher: hide the pointer in fullscreen (issue #25) */
+            static int shown = -1;
+            int want = (SDL_GetWindowFlags(win) & SDL_WINDOW_FULLSCREEN) ? SDL_DISABLE : SDL_ENABLE;
+            if (want != shown) { SDL_ShowCursor(want); shown = want; }
+        }
         while (SDL_PollEvent(&e)) {
-            if (e.type == SDL_QUIT) done = true;
-            else if (e.type == SDL_CONTROLLERDEVICEADDED) {
-                if (SDL_GameController *c = SDL_GameControllerOpen(e.cdevice.which)) g_pads.push_back(c);
+            if (e.type == SDL_QUIT && !update_installing) done = true;
+            else if (e.type == SDL_RENDER_DEVICE_RESET) {
+                ImGui_ImplSDLRenderer2_DestroyDeviceObjects();
+                redraw = true;
+            } else if (e.type == SDL_WINDOWEVENT || e.type == SDL_RENDER_TARGETS_RESET) {
+                redraw = true;
+            } else if (e.type == SDL_CONTROLLERDEVICEADDED) {
+                if (SDL_GameController *c = SDL_GameControllerOpen(e.cdevice.which)) {
+                    g_pads.push_back(c);
+                    redraw = true;
+                }
             } else if (e.type == SDL_CONTROLLERDEVICEREMOVED) {
                 SDL_GameController *c = SDL_GameControllerFromInstanceID(e.cdevice.which);
-                if (c) { g_pads.erase(std::remove(g_pads.begin(), g_pads.end(), c), g_pads.end()); SDL_GameControllerClose(c); }
-            } else if (!g_game) ui.key_event(&e);
+                if (c) {
+                    g_pads.erase(std::remove(g_pads.begin(), g_pads.end(), c), g_pads.end());
+                    SDL_GameControllerClose(c);
+                    redraw = true;
+                }
+            } else if (!g_game && !update_installing) ui.key_event(&e);
         }
+        if (poll_update()) redraw = true;
         if (g_quit) done = true;
+        if (done) break;
         if (g_game) {                             /* a game is running: wait for it */
             int code = 0;
             if (plat_poll(g_game, &code)) {
                 plat_free(g_game);
                 g_game = nullptr;
                 if (code == 10) { g_quit = true; continue; }   /* QUIT LAUNCHER in the game (main.c) */
+                Uint32 window_flags = SDL_GetWindowFlags(win);
                 load_settings();                  /* the in-game menu may have changed them */
                 refresh_meta();                   /* play time, last start */
-                SDL_SetWindowFullscreen(g_win, g_cfg.fullscreen ? SDL_WINDOW_FULLSCREEN_DESKTOP : 0);
                 ui.ignore_held();                 /* buttons still held from the game must not act */
-                SDL_ShowWindow(win);
-                SDL_RaiseWindow(win);
+                if (window_flags & SDL_WINDOW_HIDDEN) SDL_ShowWindow(win);
+                if (SDL_GetWindowFlags(win) & SDL_WINDOW_MINIMIZED) SDL_RestoreWindow(win);
+                if (window_flags & (SDL_WINDOW_HIDDEN | SDL_WINDOW_MINIMIZED))
+                    SDL_RaiseWindow(win);
+                apply_library_fullscreen();
                 last_status = 0;
+                redraw = true;
             } else {
+#ifdef _WIN32
+                /* Hiding the active library before the game is foreground can activate another application. */
+                if (!(SDL_GetWindowFlags(win) & SDL_WINDOW_HIDDEN) && plat_game_has_foreground(g_game))
+                    SDL_HideWindow(win);
+#endif
                 poll_jobs();
                 SDL_Delay(50);
                 continue;
@@ -1050,31 +1315,50 @@ int gui_main(const char *argv0)
             test_add_dir = nullptr;
             if (std::find(g_cfg.rom_dirs.begin(), g_cfg.rom_dirs.end(), d) == g_cfg.rom_dirs.end()) g_cfg.rom_dirs.push_back(d);
             save_settings(); rescan(); refresh_meta(); start_id_worker();
+            redraw = true;
         }
         if (now - last_status > 1000) {
-            poll_jobs();
+            if (!update_installing) poll_jobs();
             refresh_status();
             if (g_id_dirty.exchange(false)) { std::lock_guard<std::mutex> lk(g_mx); save_idcache(); }
             if (test_translate && g_id_todo == 0) {
                 test_translate = false;
                 std::vector<std::string> paths;
-                { std::lock_guard<std::mutex> lk(g_mx); for (auto &g : g_games) if (g.status == Status::Interpreter) paths.push_back(g.path); }
+                { std::lock_guard<std::mutex> lk(g_mx); for (auto &g : g_games) if (!g.dup && g.status == Status::Interpreter) paths.push_back(g.key()); }
                 for (auto &p : paths) enqueue(p);
             }
             last_status = now;
+            redraw = true;   /* refresh externally changing library and translation status once per second */
         }
 
-        ui.poll(g_pads);
+        if (!update_installing) ui.poll(g_pads);
+        if (g_game) continue;
+
+        Uint32 since_draw = now - drawn_at;
+        Uint32 flags = SDL_GetWindowFlags(win);
+        bool visible = !(flags & (SDL_WINDOW_HIDDEN | SDL_WINDOW_MINIMIZED));
+        bool animation_due = (flags & SDL_WINDOW_INPUT_FOCUS) && since_draw >= redraw_in_ms;
+        bool shot_ready = shot && now - shot_t0 >= (Uint32)shot_after;
+        bool draw_due = redraw || ui.revision() != drawn_revision || animation_due;
+        if (!shot_ready && (!visible || !draw_due || since_draw < 16)) {
+            SDL_Delay(8);   /* keep polling controller input and SDL events independently of drawing */
+            continue;
+        }
+
+        drawn_at = now;
+        redraw_in_ms = 1000;
+        drawn_revision = ui.revision();
+        redraw = false;
         ImGui_ImplSDLRenderer2_NewFrame();
         ImGui_ImplSDL2_NewFrame();
         ImGui::NewFrame();
-        draw_ui();
+        draw_ui(&redraw_in_ms);
         ImGui::Render();
         SDL_RenderSetScale(ren, io.DisplayFramebufferScale.x, io.DisplayFramebufferScale.y);
         SDL_SetRenderDrawColor(ren, 0, 0, 0, 255);
         SDL_RenderClear(ren);
         ImGui_ImplSDLRenderer2_RenderDrawData(ImGui::GetDrawData(), ren);
-        if (shot && SDL_GetTicks() - shot_t0 >= (Uint32)shot_after) {   /* test: NGL_GUI_SHOT=file.bmp[@ms] */
+        if (shot_ready) {   /* test: NGL_GUI_SHOT=file.bmp[@ms] */
             int w, h;
             SDL_GetRendererOutputSize(ren, &w, &h);
             SDL_Surface *sf = SDL_CreateRGBSurfaceWithFormat(0, w, h, 32, SDL_PIXELFORMAT_ARGB8888);
@@ -1084,10 +1368,11 @@ int gui_main(const char *argv0)
             done = true;
         }
         SDL_RenderPresent(ren);
-        Uint32 spent = SDL_GetTicks() - now;      /* cap at ~120 fps when there is no vsync */
+        Uint32 spent = SDL_GetTicks() - now;
         if (spent < 8) SDL_Delay(8 - spent);
     }
 
+    if (update_job) plat_free(update_job);
     /* a running translation keeps going in its own session; its helper process removes the lock file */
     if (g_id_dirty) { std::lock_guard<std::mutex> lk(g_mx); save_idcache(); }
     ImGui_ImplSDLRenderer2_Shutdown();

@@ -56,6 +56,7 @@ extern uint32_t ng_pc_hi;       /* NGL: upper PC byte (Musashi keeps the PC 32 b
 
 #define CPU ng_cpu
 
+extern int ng_sr_written;   /* NGL: set by ng_set_sr */
 void ng_set_sr(uint16_t sr);    /* swaps stacks on an S change */
 
 static inline uint16_t ng_get_sr(void) {
@@ -77,13 +78,41 @@ static inline void ng_set_usp(uint32_t v) { if (CPU.s) CPU.osp = v; else CPU.a[7
  * continues at CPU.pc once the caller returns to the dispatcher. */
 void ng_exception(int vector, uint32_t ret_pc);
 
-/* ---- NGL: data-dependent 68000 timing like Musashi (MULU: 2 per set bit, MULS: 2 per bit change of the
- * source operand, starting at 0) ---- */
+/* ---- NGL: data-dependent 68000 timing, the same as the launcher's Musashi (checked against fx68k, the cycle
+ * exact 68000 of the MiSTer cores). MULU: 2 per set bit; MULS: 2 per 01/10 pair in (source << 1); DIVU/DIVS:
+ * Jorge Cwik's algorithms (total without the effective address) ---- */
 static inline int ng_mulu_cycles(uint16_t s) { int c = 0; for (uint32_t y = s; y; y >>= 1) if (y & 1) c += 2; return c; }
 static inline int ng_muls_cycles(uint16_t s) {
-    int c = 0; uint32_t f = 0;
-    for (uint32_t y = (uint32_t)(int32_t)(int16_t)s; y; y >>= 1) if ((y & 1) != f) { c += 2; f ^= 1; }
+    int c = 0;
+    for (uint32_t t = ((uint32_t)s ^ ((uint32_t)s << 1)) & 0xFFFF; t; t &= t - 1) c += 2;
     return c;
+}
+static inline int ng_divu_cycles(uint32_t dividend, uint16_t divisor) {
+    if ((dividend >> 16) >= divisor) return 10;
+    int mc = 38; uint32_t hd = (uint32_t)divisor << 16;
+    for (int i = 0; i < 15; i++) {
+        uint32_t t = dividend;
+        dividend <<= 1;
+        if (t & 0x80000000u) dividend -= hd;
+        else { mc += 2; if (dividend >= hd) { dividend -= hd; mc--; } }
+    }
+    return mc * 2;
+}
+static inline int ng_divs_cycles(uint32_t dividend, uint16_t divisor16) {
+    int32_t dd = (int32_t)dividend, dv = (int16_t)divisor16; int mc = 6;
+    uint32_t add = dd < 0 ? 0u - (uint32_t)dd : (uint32_t)dd, adv = dv < 0 ? (uint32_t)-dv : (uint32_t)dv, aq;
+    if (dd < 0) mc++;
+    if ((add >> 16) >= adv) return (mc + 2) * 2;
+    aq = add / adv;
+    mc += 55;
+    if (dv >= 0) mc += dd >= 0 ? -1 : 1;
+    for (int i = 0; i < 15; i++) { if (!(aq & 0x8000)) mc++; aq = (aq << 1) & 0xFFFF; }
+    return mc * 2;
+}
+/* CHK trap: 38 instead of 40 cycles when the upper bound test fails first (fx68k) */
+static inline int ng_chk_trap_fast(uint16_t bound16, uint16_t v16) {
+    int32_t v = (int16_t)v16, bound = (int16_t)bound16;
+    return v > bound || (int16_t)(uint16_t)(bound16 - v16) < 0;
 }
 
 /* ---- sign/extension helpers ---- */

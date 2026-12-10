@@ -1041,10 +1041,61 @@ static inline void m68ki_check_interrupts(void);            /* ASG: check for in
 char* m68ki_disassemble_quick(unsigned int pc, unsigned int cpu_type);
 
 
+/* NGL: exact 68000 timing where Musashi approximates (checked against fx68k, the cycle exact 68000 of the
+ * MiSTer cores). MULS: 38 + 2 per 01/10 pair in (source << 1); DIVU/DIVS: Jorge Cwik's algorithms (total
+ * cycles without the effective address). */
+static inline unsigned ngl_muls_cycles(unsigned x)
+{
+	unsigned t = (x ^ (x << 1)) & 0xFFFF, c = 0;
+	for (; t; t &= t - 1) c += 2;
+	return c;
+}
+static inline int ngl_divu_cycles(unsigned dividend, unsigned divisor)
+{
+	unsigned mc, hd, i;
+	dividend &= 0xFFFFFFFF; divisor &= 0xFFFF;
+	if ((dividend >> 16) >= divisor) return 10;
+	mc = 38; hd = divisor << 16;
+	for (i = 0; i < 15; i++) {
+		unsigned t = dividend;
+		dividend = (dividend << 1) & 0xFFFFFFFF;
+		if (t & 0x80000000u) dividend = (dividend - hd) & 0xFFFFFFFF;
+		else { mc += 2; if (dividend >= hd) { dividend -= hd; mc--; } }
+	}
+	return (int)mc * 2;
+}
+static inline int ngl_divs_cycles(unsigned dividend, int divisor)
+{
+	int dd = (int)(dividend & 0xFFFFFFFF), dv = (short)divisor, mc = 6, i;
+	unsigned add = dd < 0 ? 0u - (unsigned)dd : (unsigned)dd, adv = dv < 0 ? (unsigned)-dv : (unsigned)dv, aq;
+	if (dd < 0) mc++;
+	if ((add >> 16) >= adv) return (mc + 2) * 2;
+	aq = add / adv;
+	mc += 55;
+	if (dv >= 0) mc += dd >= 0 ? -1 : 1;
+	for (i = 0; i < 15; i++) { if (!(aq & 0x8000)) mc++; aq = (aq << 1) & 0xFFFF; }
+	return mc * 2;
+}
+
 /* ======================================================================== */
 /* =========================== UTILITY FUNCTIONS ========================== */
 /* ======================================================================== */
 
+
+/* NGL: bus wait states (cartridge ROMWAIT / PWAIT, memory card): wait clocks per bus cycle for each MiB of the
+   24 bit space (ngl_wz, set by the launcher; all 0 = none). Data accesses count at the access; the instruction
+   stream (fetches, prefetch, refill after a jump) is counted per instruction after it (ngl_insn_waits). */
+extern unsigned char ngl_wz[16];
+extern int ngl_wait_any, ngl_imm_words, ngl_exc, ngl_wdone, ngl_mus_in_insn;
+extern uint ngl_last_wa, ngl_last_ra;
+#ifdef NGL_WZ_EXTERN			/* test harness: own zones */
+int ngl_hz(uint a);
+#define NGL_WZ(a) ngl_hz(a)
+#else
+#define NGL_WZ(a) ngl_wz[((a) >> 20) & 15]
+#endif
+#define NGL_BUSW(a) USE_CYCLES(NGL_WZ(a))
+void ngl_insn_waits(void);
 
 /* ---------------------------- Read Immediate ---------------------------- */
 
@@ -1081,7 +1132,8 @@ static inline uint m68ki_read_imm_16(void)
 }
 #else
 	REG_PC += 2;
-	return m68k_read_immediate_16(ADDRESS_68K(REG_PC-2));
+	ngl_imm_words++;
+	return m68k_read_memory_16(ADDRESS_68K(REG_PC-2));	/* NGL: no data wait (counted per instruction) */
 #endif /* M68K_EMULATE_PREFETCH */
 }
 
@@ -1126,7 +1178,8 @@ static inline uint m68ki_read_imm_32(void)
 	m68ki_set_fc(FLAG_S | FUNCTION_CODE_USER_PROGRAM); /* auto-disable (see m68kcpu.h) */
 	m68ki_check_address_error(REG_PC, MODE_READ, FLAG_S | FUNCTION_CODE_USER_PROGRAM); /* auto-disable (see m68kcpu.h) */
 	REG_PC += 4;
-	return m68k_read_immediate_32(ADDRESS_68K(REG_PC-4));
+	ngl_imm_words += 2;
+	return m68k_read_memory_32(ADDRESS_68K(REG_PC-4));	/* NGL: no data wait */
 #endif /* M68K_EMULATE_PREFETCH */
 }
 
@@ -1148,6 +1201,7 @@ static inline uint m68ki_read_8_fc(uint address, uint fc)
 	    address = pmmu_translate_addr(address);
 #endif
 
+	NGL_BUSW(address); ngl_last_ra = (address + 1) | 0x80000000u;
 	return m68k_read_memory_8(ADDRESS_68K(address));
 }
 static inline uint m68ki_read_16_fc(uint address, uint fc)
@@ -1161,6 +1215,7 @@ static inline uint m68ki_read_16_fc(uint address, uint fc)
 	    address = pmmu_translate_addr(address);
 #endif
 
+	NGL_BUSW(address); ngl_last_ra = (address + 2) | 0x80000000u;
 	return m68k_read_memory_16(ADDRESS_68K(address));
 }
 static inline uint m68ki_read_32_fc(uint address, uint fc)
@@ -1174,6 +1229,7 @@ static inline uint m68ki_read_32_fc(uint address, uint fc)
 	    address = pmmu_translate_addr(address);
 #endif
 
+	NGL_BUSW(address); NGL_BUSW(address + 2); ngl_last_ra = (address + 4) | 0x80000000u;
 	return m68k_read_memory_32(ADDRESS_68K(address));
 }
 
@@ -1187,6 +1243,7 @@ static inline void m68ki_write_8_fc(uint address, uint fc, uint value)
 	    address = pmmu_translate_addr(address);
 #endif
 
+	NGL_BUSW(address); ngl_last_wa = address | 0x80000000u;
 	m68k_write_memory_8(ADDRESS_68K(address), value);
 }
 static inline void m68ki_write_16_fc(uint address, uint fc, uint value)
@@ -1200,6 +1257,7 @@ static inline void m68ki_write_16_fc(uint address, uint fc, uint value)
 	    address = pmmu_translate_addr(address);
 #endif
 
+	NGL_BUSW(address); ngl_last_wa = address | 0x80000000u;
 	m68k_write_memory_16(ADDRESS_68K(address), value);
 }
 static inline void m68ki_write_32_fc(uint address, uint fc, uint value)
@@ -1213,6 +1271,7 @@ static inline void m68ki_write_32_fc(uint address, uint fc, uint value)
 	    address = pmmu_translate_addr(address);
 #endif
 
+	NGL_BUSW(address); NGL_BUSW(address + 2); ngl_last_wa = address | 0x80000000u;
 	m68k_write_memory_32(ADDRESS_68K(address), value);
 }
 
@@ -1228,6 +1287,7 @@ static inline void m68ki_write_32_pd_fc(uint address, uint fc, uint value)
 	    address = pmmu_translate_addr(address);
 #endif
 
+	NGL_BUSW(address); NGL_BUSW(address + 2); ngl_last_wa = address | 0x80000000u;
 	m68k_write_memory_32_pd(ADDRESS_68K(address), value);
 }
 #endif
@@ -1485,6 +1545,7 @@ static inline void m68ki_jump_vector(uint vector)
 	REG_PC = (vector<<2) + REG_VBR;
 	REG_PC = m68ki_read_data_32(REG_PC);
 	m68ki_pc_changed(REG_PC);
+	if (ngl_wait_any) { USE_CYCLES(NGL_WZ(REG_PC) + NGL_WZ(REG_PC + 2)); ngl_exc = 1; }	/* NGL: refill at the handler */
 }
 
 
@@ -2107,6 +2168,9 @@ static inline void m68ki_exception_interrupt(uint int_level)
 	if(CPU_STOPPED)
 		return;
 
+	/* NGL: the instruction that let the interrupt in (SR change) ends first, with its fetches */
+	if (ngl_wait_any && ngl_mus_in_insn && !ngl_wdone) ngl_insn_waits();
+
 	/* Acknowledge the interrupt */
 	vector = m68ki_int_ack(int_level);
 
@@ -2148,6 +2212,7 @@ static inline void m68ki_exception_interrupt(uint int_level)
 	}
 
 	m68ki_jump(new_pc);
+	if (ngl_wait_any) USE_CYCLES(NGL_WZ(new_pc) + NGL_WZ(new_pc + 2));	/* NGL: refill at the handler */
 
 	/* Defer cycle counting until later */
 	USE_CYCLES(CYC_EXCEPTION[vector]);

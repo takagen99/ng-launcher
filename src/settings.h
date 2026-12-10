@@ -1,12 +1,13 @@
 /* Launcher settings shared by the library frontend (gui.cpp) and the game window (present.cpp).
  *   ~/.config/neogeo-launcher/launcher.ini        global: ROM folders, video, audio, shader, region, controls
- *   ~/.config/neogeo-launcher/games/<name>.ini     per game: region, system, soft DIPs, shader override, favourite
+ *   ~/.config/neogeo-launcher/games/<name>.ini     per game: region, system, soft DIPs, shader, controls, favourite
  *   ~/.local/share/neogeo-launcher/stats/<name>.ini  per game: play time, last start (written by the game)
  * <name> is the set name of a cartridge ZIP or the file name (without extension) of a CD image. */
 #pragma once
 #include "input.h"
 
 #include <map>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -21,7 +22,9 @@ bool file_exists(const std::string &path);
 std::string file_stem(const std::string &path);
 
 enum ScaleMode { SCALE_FIT = 0, SCALE_INTEGER = 1 };
+constexpr int MAX_FULLSCREEN_INTEGER_SCALE = 20;
 enum Aspect { ASPECT_4_3 = 0, ASPECT_SQUARE = 1, ASPECT_STRETCH = 2 };
+enum PictureWidth { WIDTH_GLOBAL = -1, WIDTH_AUTO = 0, WIDTH_304 = 1, WIDTH_320 = 2 };
 
 using ShaderParams = std::map<std::string, float>;
 
@@ -29,12 +32,16 @@ struct Settings {
     std::vector<std::string> rom_dirs;
     int scale = 3;                /* initial window scale */
     bool fullscreen = false;
+    bool exclusive_fullscreen = false;
+    bool auto_load_state = false;
     int text_size = 1;            /* library menu text: 0 small, 1 medium, 2 large */
     int region = 0;               /* 0 Japan, 1 USA, 2 Europe */
     bool mvs = false;             /* cartridges in arcade mode (MVS) instead of home mode (AES) */
     bool free_play = true;        /* arcade mode: start without coins */
     int scale_mode = SCALE_FIT;
+    int fullscreen_integer_scale = 0; /* 0 = largest integer scale that fits */
     int aspect = ASPECT_4_3;
+    int picture_width = WIDTH_320;
     bool smooth = false;          /* bilinear filter when no shader is active */
     int volume = 100;             /* percent */
     int widescreen = 2;           /* STUDIO: 0 off, 1 400, 2 16:9 (424), 3 480 pixels (widescreen.c) */
@@ -46,7 +53,7 @@ struct Settings {
     bool shader_on = false;
     std::string shader;           /* .slangp preset, "bundled:<path>" for the shipped ones */
     ShaderParams shader_params;   /* parameter overrides for that preset */
-    NglInputMap input;            /* controls of both players */
+    NglInputMap input;            /* controls for all players */
     Settings() { ngl_input_defaults(&input); }
 };
 
@@ -56,17 +63,26 @@ struct GameSettings {
     int dip[10];
     int count[2];
     int shader_mode = 0;          /* 0 = global default, 1 = off, 2 = own preset */
+    int picture_width = WIDTH_GLOBAL;
     std::string shader;
     ShaderParams shader_params;
     bool favourite = false;
+    int cpu_speed = 100;          /* 68000 clock in percent (overclock), 100 = original */
+    std::optional<NglInputMap> input; /* empty = use global controls */
     GameSettings() { for (int &d : dip) d = -1; count[0] = count[1] = -1; }
 };
+
+/* choices of the per game CPU SPEED setting */
+const std::vector<int> &cpu_speed_values();
+std::vector<std::string> cpu_speed_names();
+int cpu_speed_index(int percent);
 
 Settings load_settings();
 void save_settings(const Settings &s);
 std::string game_settings_name(const std::string &game_path);
 GameSettings load_game_settings(const std::string &name);
 void save_game_settings(const std::string &name, const std::string &title, const GameSettings &gs);
+void save_game_controls(const std::string &name, const std::string &title, const std::optional<NglInputMap> &input);
 /* play statistics, kept apart from the settings: the game process writes them while it runs */
 struct PlayStats {
     long long seconds = 0;        /* total time played (game running, in-game menu closed) */

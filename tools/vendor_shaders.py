@@ -6,6 +6,8 @@ Bundled presets:
   crt/crt-guest-advanced*.slangp    guest(r)'s own presets from libretro/slang-shaders
   presets/crt-royale*.slangp,       the crt-royale presets of libretro/slang-shaders' presets folder
   presets/crt-royale-fast/**        (crt-royale-fast incl. its 4k variants)
+  crt/crt-royale-fake-bloom.slangp  single presets asked for by players; fake-bloom is written to presets/ (next to
+  crt/crt-aperture.slangp           the other crt-royale presets) with its relative paths adjusted
 
 The presets reference .slang passes, #include files, LUT textures and other presets through relative paths
 that assume the libretro/slang-shaders layout (sonkun/ sits next to crt/). This script follows every reference
@@ -25,6 +27,9 @@ import sys
 GUEST_PRESETS = ['crt/crt-guest-advanced.slangp', 'crt/crt-guest-advanced-fast.slangp',
                  'crt/crt-guest-advanced-fastest.slangp', 'crt/crt-guest-advanced-hd.slangp',
                  'crt/crt-guest-advanced-ntsc.slangp', 'crt/crt-guest-advanced-pal.slangp']
+
+EXTRA_PRESETS = ['crt/crt-royale-fake-bloom.slangp', 'crt/crt-aperture.slangp']
+RELOCATE = {'crt/crt-royale-fake-bloom.slangp': 'presets/crt-royale-fake-bloom.slangp'}
 
 import glob
 
@@ -75,7 +80,7 @@ def main():
             if f.endswith('.slangp'):
                 full = os.path.join(root, f)
                 tree[os.path.relpath(full, a.sonkun)] = full
-    for p in GUEST_PRESETS + royale_presets(src):
+    for p in GUEST_PRESETS + EXTRA_PRESETS + royale_presets(src):
         tree[p] = os.path.join(src, p)
 
     todo = list(tree)
@@ -116,9 +121,19 @@ def main():
             q = os.path.join(out, e)
             shutil.rmtree(q) if os.path.isdir(q) else os.remove(q)
     for rel, full in sorted(tree.items()):
-        dst = os.path.join(out, rel)
+        dst = os.path.join(out, RELOCATE.get(rel, rel))
         os.makedirs(os.path.dirname(dst), exist_ok=True)
-        shutil.copyfile(full, dst)
+        if rel in RELOCATE:   # rewrite the preset's references relative to its new folder
+            with open(full, encoding='utf-8') as fp:
+                text = fp.read()
+            for r in sorted(set(preset_refs(text)), key=len, reverse=True):
+                dep = os.path.normpath(os.path.join(os.path.dirname(rel), r.replace('\\', '/')))
+                new = os.path.relpath(dep, os.path.dirname(RELOCATE[rel])).replace(os.sep, '/')
+                text = text.replace('"' + r + '"', '"' + new + '"')
+            with open(dst, 'w', encoding='utf-8') as fp:
+                fp.write(text)
+        else:
+            shutil.copyfile(full, dst)
 
     commit = subprocess.run(['git', '-C', src, 'rev-parse', 'HEAD'], capture_output=True, text=True).stdout.strip()
     with open(os.path.join(out, 'SOURCE.txt'), 'w') as fp:

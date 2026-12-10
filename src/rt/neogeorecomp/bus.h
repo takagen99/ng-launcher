@@ -35,14 +35,39 @@ static inline uint32_t ngl_mirror(uint32_t a) { return (ngl_cart && a >= 0x11000
 void ngl_verify_write(uint32_t a, int size, uint32_t v);
 void ngl_verify_io(void);
 
+/* Bus wait states (cartridge ROMWAIT / PWAIT, memory card; Musashi m68kcpu.c has the same rules): wait clocks
+   per bus cycle. A game library gets them as constants (-DNGL_WAIT_ROM=... from tools/recomp_ngcd.py, 0 = the
+   code disappears), the launcher itself reads Musashi's table. */
+#if defined(NGL_WAIT_ROM) || defined(NGL_HOST_TABLE)
+#ifndef NGL_WAIT_ROM
+#define NGL_WAIT_ROM 0
+#endif
+#ifndef NGL_WAIT_PORT
+#define NGL_WAIT_PORT 0
+#endif
+#ifndef NGL_WAIT_CARD
+#define NGL_WAIT_CARD 0
+#endif
+#define NGL_WZD(a) (((a) & 0xF00000u) == 0 ? NGL_WAIT_ROM : ((a) & 0xF00000u) == 0x200000u ? NGL_WAIT_PORT : \
+                    ((a) & 0xC00000u) == 0x800000u ? NGL_WAIT_CARD : 0)
+#else
+extern unsigned char ngl_wz[16];
+#define NGL_WZD(a) ngl_wz[((a) >> 20) & 15]
+#endif
+/* instruction stream: n words fetched in the zone of a; refill (2 words) at a jump target */
+#define NGL_FW(n, a) (ng_cycles += (n) * NGL_WZD((uint32_t)(a)))
+static inline void ngl_refill(uint32_t t) { ng_cycles += NGL_WZD(t) + NGL_WZD(t + 2); }
+
 static inline uint8_t ng_r8(uint32_t a) {
     a &= 0xFFFFFF;
+    ng_cycles += NGL_WZD(a);
     if (a < 0x200000) return ngl_ram[ngl_mirror(a)];
     if (ngl_verify) ngl_verify_io();
     return bus_read8(a);
 }
 static inline uint16_t ng_r16(uint32_t a) {
     a &= 0xFFFFFE;
+    ng_cycles += NGL_WZD(a);
     if (a < 0x200000) { a = ngl_mirror(a); return (uint16_t)(ngl_ram[a] << 8 | ngl_ram[a + 1]); }
     if (ngl_verify) ngl_verify_io();
     return bus_read16(a);
@@ -50,6 +75,7 @@ static inline uint16_t ng_r16(uint32_t a) {
 static inline uint32_t ng_r32(uint32_t a) { return (uint32_t)ng_r16(a) << 16 | ng_r16(a + 2); }
 static inline void ng_w8(uint32_t a, uint8_t v) {
     a &= 0xFFFFFF;
+    ng_cycles += NGL_WZD(a);
     if (ngl_verify) ngl_verify_write(a, 1, v);
     if (a < 0x200000) {
         if (ngl_cart) { if (a < 0x100000) return; a = 0x100000 | (a & 0xFFFF); }
@@ -59,6 +85,7 @@ static inline void ng_w8(uint32_t a, uint8_t v) {
 }
 static inline void ng_w16(uint32_t a, uint16_t v) {
     a &= 0xFFFFFE;
+    ng_cycles += NGL_WZD(a);
     if (ngl_verify) ngl_verify_write(a, 2, v);
     if (a < 0x200000) {
         if (ngl_cart) { if (a < 0x100000) return; a = 0x100000 | (a & 0xFFFF); }

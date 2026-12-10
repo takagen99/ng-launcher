@@ -339,24 +339,57 @@ static void pvc_ram_written(int offset)
 }
 
 /* ---------- game table (cartridge classes cmc/sma/pcm2/pvc/kof2k2 in MAME) ----------------------- */
-typedef struct { const char *set; int cmc50, key, fixbank, sma, k2, pcm2dec, pcm2swap, pvc; } ProtGame;
+typedef struct { const char *set; int cmc50, key, fixbank, sma, k2, pcm2dec, pcm2swap, pvc, bigfix; } ProtGame;
+/* bigfix: a CMC42 set with the larger, banked character set (512 KiB FIX cut from the C-ROM end; CMC50 sets
+   always have it). Clones are listed when MAME gives them the same cartridge class as their parent
+   (cartslot_fixed in neogeo.cpp); clones with their own class (garouh, mslug3a, kof2003h, kf2k2pls) are not.
+   fixbank: FIX bank switching, 1 = per line (MAME), 2 = per tile (MAME), 3 = none, always the default bank 3:
+   Metal Slug 5 (NEO-PVC board) writes the line-bank pattern for bank 2 at row 0 like Metal Slug 3 and 4, but its
+   attract text and logo are in bank 3 (Geolith does not bank it either; with line banking its arcade-mode
+   "METAL SLUG 5 / INSERT COIN / CREDIT" overlay was blank). KOF 2002 has no FIX banking either: its characters
+   are in bank 3, the last 128 KiB (MAME's 128 KiB "fixed" region is cut from the C-ROM end; with bank 0 the FIX
+   layer showed garbage). */
 static const ProtGame games[] = {
-    /* set       CMC50 key    FIX SMA          kof2k2       PCM2 addresses / swap */
-    { "kof99",    0, 0x00, 1, SMA_KOF99,   K2_NONE,     0, -1 },
-    { "garou",    0, 0x06, 1, SMA_GAROU,   K2_NONE,     0, -1 },
-    { "mslug3",   0, 0xad, 1, SMA_MSLUG3,  K2_NONE,     0, -1 },
-    { "kof2000",  1, 0x00, 2, SMA_KOF2000, K2_NONE,     0, -1 },
-    { "kof2001",  1, 0x1e, 1, SMA_NONE,    K2_NONE,     0, -1 },
-    { "sengoku3", 0, 0xfe, 1, SMA_NONE,    K2_NONE,     0, -1 },
-    { "mslug4",   1, 0x31, 1, SMA_NONE,    K2_NONE,     8, -1 },
-    { "rotd",     1, 0x3f, 1, SMA_NONE,    K2_NONE,    16, -1 },
-    { "kof2002",  1, 0xec, 0, SMA_NONE,    K2_KOF2002,  0,  0 },
-    { "matrim",   1, 0x6a, 2, SMA_NONE,    K2_KOF2002,  0,  1 },
-    { "samsho5",  1, 0x0f, 1, SMA_NONE,    K2_SAMSHO5,  0,  4 },
-    { "samsh5sp", 1, 0x0d, 1, SMA_NONE,    K2_SAMSH5SP, 0,  6 },
-    { "mslug5",   1, 0x19, 1, SMA_NONE,    K2_NONE,     0,  2, PVC_MSLUG5 },
-    { "svc",      1, 0x57, 2, SMA_NONE,    K2_NONE,     0,  3, PVC_SVC },
-    { "kof2003",  1, 0x9d, 2, SMA_NONE,    K2_NONE,     0,  5, PVC_KOF2003 },
+    /* set         CMC50 key    FIX SMA          kof2k2       PCM2 addresses / swap, PVC, bigfix */
+    { "kof99",      0, 0x00, 1, SMA_KOF99,   K2_NONE,     0, -1 },
+    { "kof99h",     0, 0x00, 1, SMA_KOF99,   K2_NONE,     0, -1 },
+    { "kof99e",     0, 0x00, 1, SMA_KOF99,   K2_NONE,     0, -1 },
+    { "kof99k",     0, 0x00, 1, SMA_KOF99,   K2_NONE,     0, -1 },
+    { "kof99ka",    0, 0x00, 1, SMA_NONE,    K2_NONE,     0, -1 },
+    { "garou",      0, 0x06, 1, SMA_GAROU,   K2_NONE,     0, -1, PVC_NONE, 1 },
+    { "garouha",    0, 0x06, 1, SMA_GAROU,   K2_NONE,     0, -1, PVC_NONE, 1 },
+    { "mslug3",     0, 0xad, 1, SMA_MSLUG3,  K2_NONE,     0, -1, PVC_NONE, 1 },
+    { "mslug3h",    0, 0xad, 1, SMA_NONE,    K2_NONE,     0, -1, PVC_NONE, 1 },
+    { "kof2000",    1, 0x00, 2, SMA_KOF2000, K2_NONE,     0, -1 },
+    { "kof2000n",   1, 0x00, 2, SMA_NONE,    K2_NONE,     0, -1 },
+    { "kof2001",    1, 0x1e, 1, SMA_NONE,    K2_NONE,     0, -1 },
+    { "kof2001h",   1, 0x1e, 1, SMA_NONE,    K2_NONE,     0, -1 },
+    { "sengoku3",   0, 0xfe, 1, SMA_NONE,    K2_NONE,     0, -1 },
+    { "sengoku3a",  0, 0xfe, 1, SMA_NONE,    K2_NONE,     0, -1 },
+    { "zupapa",     0, 0xbd, 1, SMA_NONE,    K2_NONE,     0, -1 },
+    { "ganryu",     0, 0x07, 1, SMA_NONE,    K2_NONE,     0, -1 },
+    { "s1945p",     0, 0x05, 1, SMA_NONE,    K2_NONE,     0, -1 },
+    { "preisle2",   0, 0x9f, 1, SMA_NONE,    K2_NONE,     0, -1 },
+    { "bangbead",   0, 0xf8, 1, SMA_NONE,    K2_NONE,     0, -1 },
+    { "nitd",       0, 0xff, 1, SMA_NONE,    K2_NONE,     0, -1 },
+    { "mslug4",     1, 0x31, 1, SMA_NONE,    K2_NONE,     8, -1 },
+    { "mslug4h",    1, 0x31, 1, SMA_NONE,    K2_NONE,     8, -1 },
+    { "rotd",       1, 0x3f, 1, SMA_NONE,    K2_NONE,    16, -1 },
+    { "rotdh",      1, 0x3f, 1, SMA_NONE,    K2_NONE,    16, -1 },
+    { "pnyaa",      1, 0x2e, 1, SMA_NONE,    K2_NONE,     4, -1 },
+    { "pnyaaa",     1, 0x2e, 1, SMA_NONE,    K2_NONE,     4, -1 },
+    { "kof2002",    1, 0xec, 3, SMA_NONE,    K2_KOF2002,  0,  0 },
+    { "matrim",     1, 0x6a, 2, SMA_NONE,    K2_KOF2002,  0,  1 },
+    { "samsho5",    1, 0x0f, 1, SMA_NONE,    K2_SAMSHO5,  0,  4 },
+    { "samsho5a",   1, 0x0f, 1, SMA_NONE,    K2_SAMSHO5,  0,  4 },
+    { "samsho5h",   1, 0x0f, 1, SMA_NONE,    K2_SAMSHO5,  0,  4 },
+    { "samsh5sp",   1, 0x0d, 1, SMA_NONE,    K2_SAMSH5SP, 0,  6 },
+    { "samsh5sph",  1, 0x0d, 1, SMA_NONE,    K2_SAMSH5SP, 0,  6 },
+    { "samsh5spho", 1, 0x0d, 1, SMA_NONE,    K2_SAMSH5SP, 0,  6 },
+    { "mslug5",     1, 0x19, 3, SMA_NONE,    K2_NONE,     0,  2, PVC_MSLUG5 },
+    { "mslug5h",    1, 0x19, 3, SMA_NONE,    K2_NONE,     0,  2, PVC_MSLUG5 },
+    { "svc",        1, 0x57, 2, SMA_NONE,    K2_NONE,     0,  3, PVC_SVC },
+    { "kof2003",    1, 0x9d, 2, SMA_NONE,    K2_NONE,     0,  5, PVC_KOF2003 },
 };
 static const ProtGame *pg;
 int cart_fix_banktype;
@@ -412,23 +445,37 @@ bool cart_prot_known(const char *set)
     return false;
 }
 
-void cart_prot_load(const char *set)
+/* decrypted: the data is already decrypted (.neo file): only the run-time parts (SMA and PVC banking, FIX bank
+   type, kof98 overlay) are set up, and the sizes are made the same as after decrypting a MAME set */
+void cart_prot_load(const char *set, bool decrypted)
 {
     prot = P_NONE; pg = NULL; sma = SMA_NONE; pvc = PVC_NONE; cart_fix_banktype = 0;
     for (size_t i = 0; i < sizeof games / sizeof *games; i++) if (!strcasecmp(games[i].set, set)) pg = &games[i];
     if (pg) {
         prot = P_TABLE; sma = pg->sma; cart_fix_banktype = pg->fixbank;
+        pvc = pg->pvc;
+        if (decrypted) {
+            /* the decrypted M1 of a CMC50 set is 512 KiB (MAME "audiocrypt"), zero after the program; .neo files
+               keep only the used part */
+            if (pg->cmc50 && ng->m1_size < 0x80000) {
+                uint8_t *m = calloc(1, 0x80000);
+                memcpy(m, ng->m1, ng->m1_size);
+                free(ng->m1); ng->m1 = m; ng->m1_size = 0x80000;
+            }
+            if (sma) ng->prom_size = 0x900000;
+            port_log("cart: %s (decrypted data%s%s)\n", set, sma ? ", SMA" : "", pvc ? ", PVC" : "");
+            return;
+        }
         if (sma) sma_decrypt_68k();
         if (pg->k2) kof2k2_decrypt_68k(pg->k2);
-        pvc = pg->pvc;
         if (pvc) pvc_decrypt_68k(pvc);
         if (pg->pcm2swap >= 0) pcm2_swap(ng->vroma, ng->vroma_size, pg->pcm2swap);
         if (pg->pcm2dec) pcm2_decrypt(ng->vroma, ng->vroma_size, pg->pcm2dec);
         cmc_set_tables(pg->cmc50);
         cmc_gfx_decrypt(ng->crom, ng->crom_size, pg->key);
         /* size of the FIX data cut from the end of the C-ROM: 512 KiB on all CMC50 sets and on the CMC42 sets
-           with the larger, banked character set (Garou, Metal Slug 3: their HUD uses FIX banks 0-2) */
-        uint32_t fs = pg->cmc50 || !strcasecmp(set, "garou") || !strcasecmp(set, "mslug3") ? 0x80000 : 0x20000;
+           with the larger, banked character set (bigfix: Garou, Metal Slug 3: their HUD uses FIX banks 0-2) */
+        uint32_t fs = pg->cmc50 || pg->bigfix ? 0x80000 : 0x20000;
         memset(ng->fix, 0, sizeof ng->fix);
         cmc_sfix_decrypt(ng->crom, ng->crom_size, ng->fix, fs);
         ng->fix_size = fs;
@@ -440,7 +487,7 @@ void cart_prot_load(const char *set)
     if (!strncasecmp(set, "kof98", 5) && strcasecmp(set, "kof98h")) {   /* kof98h (AES) is not encrypted */
         prot = P_KOF98;
         if (ng->prom_size >= 0x600000) {
-            kof98_decrypt_68k(ng->prom);
+            if (!decrypted) kof98_decrypt_68k(ng->prom);   /* .neo: decrypted, with the unused last MiB */
             ng->prom_size = 0x500000;
         }
         kof98_default[0] = rd16(ng->prom + 0x100);

@@ -225,6 +225,10 @@ void recomp_enable_verify(void) { verify_enabled = true; }
 static uint64_t st_bad_dispatch;
 static uint32_t last_native;
 static int bad_dispatch_flag;
+/* set by every SR write of translated code (move/andi/ori/eori to SR, RTE, STOP): the 68000 (and Musashi,
+   m68ki_set_sr) takes a pending interrupt the mask now allows before the next instruction, also when the
+   write ends the time slice (Captain Tomaday $5F72: move.w (a7)+,sr with the budget used up) */
+#define sr_written ng_sr_written            /* set in ng_set_sr (cpu.c): the library calls it directly */
 void ng_bad_dispatch(uint32_t pc)
 {
     bad_dispatch_flag = 1;   /* limited logging: an error in a loop must not flood the log */
@@ -410,14 +414,32 @@ void recomp_sync_from_musashi(void) { from_musashi(); }
 void recomp_sync_to_musashi(void) { to_musashi(); }
 
 /* ---------- Dispatcher ---------------------------------------------------- */
+int ngl_irq_wait_cycles(int pos);
 static int irq_level(void)
 {
     for (int i = 3; i >= 1; i--) if (ng->irq_pending & (1 << i)) return i;
     return 0;
 }
 
-static int64_t line_target;              /* continuous: the overhang of the previous line is subtracted */
+static int64_t line_target;              /* end of the current line; continuous: the overhang of the previous
+                                            line is subtracted */
 int recomp_overshoot(void) { return (int)(ng_cycles - line_target); }
+/* cycle position in the current line: native code has counted the current instruction already; in an
+   interpreter section ng_cycles stands before the Musashi step */
+int recomp_line_pos(void)
+{
+    int p = (int)(ng_cycles - line_target) + ngl_cyc_line;
+    return in_musashi ? p + ngl_musashi_insn_pos() : p;
+}
+/* position between instructions (the line loop's view) */
+int recomp_line_now(void) { return (int)(ng_cycles - line_target) + ngl_cyc_line; }
+/* the reset cycles count as spent in the line after the reset, as in Musashi: the line ends earlier on
+   ng_cycles, and the following lines keep their full length */
+void recomp_line_begin(void)
+{
+    line_target += ngl_cyc_line - reset_deficit;
+    reset_deficit = 0;
+}
 void recomp_set_overshoot(int c) { line_target = ng_cycles - c; }
 
 /* ---------- RAM code modules ---------------------------------------------------
@@ -480,26 +502,35 @@ static void ram_snapshot(uint32_t pc)
     if (profile) fprintf(profile, "RAMCODE %06x %08x\n", pc, h);
 }
 
-int recomp_run(int cycles)
+/* interrupt acceptance at an instruction boundary (CPU.pc 24 bits, ng_pc_hi set) */
+static void accept_irq(void)
 {
-    line_target += cycles;
-    int64_t start = ng_cycles, target = line_target - reset_deficit;
-    reset_deficit = 0;                   /* only the first line (reset cycles, like Musashi) */
-    while (ng_cycles < target) {
+    int lvl = irq_level();
+    if (lvl && (lvl > CPU.ipl || lvl == 7)) {
+        int wait = ngl_irq_wait_cycles((int)(ng_cycles - line_target) + ngl_cyc_line);   /* E clock sync */
+        ng_exception(ngl_irq_vector(lvl), CPU.pc | ng_pc_hi);
+        ng_pc_hi = CPU.pc & 0xFF000000u;           /* the vector determines the upper byte (usually 0) */
+        CPU.pc &= 0xFFFFFF;
+        ng_cycles += 10 + wait;                    /* interrupt acceptance: 44 cycles like Musashi
+                                                      (ng_exception counts 34) + E clock sync */
+        CPU.ipl = (uint8_t)lvl;
+        CPU.stopped = 0;
+    }
+}
+
+/* run up to cycle pos of the current line (recomp_line_begin starts a line); the line may be split at events
+   (raster timer), which the interpreter splits at the same points. ngl_seg_break ends the run after the
+   current instruction (a timer write changed the next event). */
+int recomp_run_to(int pos)
+{
+    int64_t start = ng_cycles, target = line_target - ngl_cyc_line + pos;
+    while (ng_cycles < target && !ngl_seg_break) {
         /* upper PC byte as state (Musashi keeps the PC 32 bits wide; return addresses and exception frames
          * contain it), routines and lookup work with 24 bits */
         ng_pc_hi = CPU.pc & 0xFF000000u;
         CPU.pc &= 0xFFFFFF;
-        int lvl = irq_level();
-        if (lvl && (lvl > CPU.ipl || lvl == 7)) {
-            ng_exception(ngl_irq_vector(lvl), CPU.pc | ng_pc_hi);
-            ng_pc_hi = CPU.pc & 0xFF000000u;           /* the vector determines the upper byte (usually 0) */
-            CPU.pc &= 0xFFFFFF;
-            ng_cycles += 10;                           /* interrupt acceptance: 44 cycles like Musashi
-                                                          (ng_exception counts 34) */
-            CPU.ipl = (uint8_t)lvl;
-            CPU.stopped = 0;
-        }
+        sr_written = 0;
+        accept_irq();
         if (CPU.stopped) {                            /* STOP: wait out the rest of the time slice like
                                                          Musashi */
             CPU.pc |= ng_pc_hi;
@@ -625,6 +656,8 @@ int recomp_run(int cycles)
             else if (op == 0x4EB9 && !(t & 1)) { ng_push32((pc + 6) | ng_pc_hi); CPU.pc = t; c = 20; }
             else if (op == 0x4E75) { CPU.pc = ng_pop32(); c = 16; }
             else if (op == 0x4E73 && CPU.s) { uint16_t sr = ng_pop16(); CPU.pc = ng_pop32(); ng_set_sr(sr); c = 20; }
+            if (c) c += op == 0x4E71 ? NGL_WZD(pc) : NGL_WZD(CPU.pc) + NGL_WZD(CPU.pc + 2)   /* wait states: */
+                        + (op == 0x4EF9 || op == 0x4EB9 ? NGL_WZD(pc) : 0);   /* fetch / refill (m68kcpu.c) */
             if (c && !(CPU.pc & 1)) {
                 ng_cycles += c;
                 st_native_cycles += (uint64_t)c;
@@ -656,12 +689,20 @@ int recomp_run(int cycles)
             int done = m68k_execute(1);
             ng_cycles += done > 0 ? done : 4;
             pc = m68k_get_reg(NULL, M68K_REG_PC) & 0xFFFFFF;
-        } while (ng_cycles < target && !lookup(pc) && !(pc >= 0xC00000 && pc < 0xD00000));
+        } while (ng_cycles < target && !ngl_seg_break && !lookup(pc) && !(pc >= 0xC00000 && pc < 0xD00000));
         in_musashi = false;
         from_musashi();
+        sr_written = 0;                                /* Musashi took unmasked interrupts itself */
         st_fallback_slices++;
         int done = (int)(ng_cycles - c0);
         st_fallback_cycles += (uint64_t)(done > 0 ? done : 4);
+    }
+    if (sr_written) {                                 /* the last instruction wrote SR: take what it unmasked */
+        sr_written = 0;
+        ng_pc_hi = CPU.pc & 0xFF000000u;
+        CPU.pc &= 0xFFFFFF;
+        accept_irq();
+        CPU.pc |= ng_pc_hi;
     }
     return (int)(ng_cycles - start);
 }
@@ -690,6 +731,7 @@ void recomp_stats(void)
 }
 
 void recomp_add_cycles(int c) { ng_cycles += c; }
+void recomp_request_exit(void) { ng_next_event = 0; }   /* native routine returns after the instruction */
 void recomp_set_reset_deficit(int c) { reset_deficit = c; }
 uint32_t recomp_current_pc(void) { return CPU.pc; }
 

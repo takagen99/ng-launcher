@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Recompiles all games (NGCD images, cartridge sets) in a directory and checks every result
+"""Recompiles all games (NGCD images, cartridge sets, .neo files also in sub folders) in a directory and checks every result
 bit-exactly against the interpreter (RAM/VRAM/Z80 hash per frame).
   recomp_batch.py <dir> <report.md> [--frames N] [--resume] [--coverage N] [--seeds 1,2,3,4] [--jobs J]
 
@@ -116,7 +116,10 @@ def main():
             cells = [c.strip() for c in line.strip('|').split('|')]
             if len(cells) == 5: rows[cells[0]] = tuple(cells)
             elif len(cells) == 4: rows[cells[0]] = (cells[0], cells[1], cells[2], '-', cells[3])
-    todo = [d for d in sorted(glob.glob(os.path.join(a.dir, '*.chd')) + glob.glob(os.path.join(a.dir, '*.zip'))) if os.path.basename(d)[:-4] not in rows]
+    # .neo collections keep their games in sub folders (genres)
+    found = glob.glob(os.path.join(a.dir, '*.chd')) + glob.glob(os.path.join(a.dir, '*.zip')) + \
+        glob.glob(os.path.join(a.dir, '**', '*.neo'), recursive=True)
+    todo = [d for d in sorted(found) if os.path.basename(d)[:-4] not in rows]
     lock = threading.Lock()
 
     def write_report():

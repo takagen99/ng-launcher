@@ -1,7 +1,6 @@
 # Neo Geo Launcher – Manual
 
-This manual explains the menus, where each option lives, the controls, and how to start games from the
-command line or from Steam. For installation see the [README](../README.md#installation).
+For installation and system requirements, see the [README](../README.md#installation).
 
 - [Controls in the menus](#controls-in-the-menus)
 - [The library](#the-library)
@@ -13,284 +12,244 @@ command line or from Steam. For installation see the [README](../README.md#insta
 - [Command line](#command-line)
 - [Steam and other frontends](#steam-and-other-frontends)
 - [Files and folders](#files-and-folders)
-- [Where is …?](#where-is-)
 
 ## Controls in the menus
 
-All menus (library and in-game) work with a gamepad or the keyboard; no mouse is needed.
+The same controls work in the library and in-game menus. The bottom line shows the available shortcuts.
 
 | Action | Gamepad | Keyboard |
 |---|---|---|
-| Move | D-pad or left stick | arrow keys |
-| Change a value | left / right | left / right |
-| Confirm (A) | A | Enter or Space |
-| Back (B) | B | Esc or Backspace |
-| Filter (X, library) | X | Tab |
-| Game options (Y, library) | Y | F2 |
-| Jump to previous / next letter (library) | LB / RB | Page Up / Page Down |
-| Main menu (library) | Start | Esc |
-
-The bottom line of every page names the buttons that do something there, and the grey line above it explains
-the selected row.
+| Move or change a value | D-pad or left stick | Arrow keys |
+| Confirm | A | Enter or Space |
+| Back | B | Esc or Backspace |
+| Open game options (library) | Y or Right | F2 or Right |
+| Cycle list filters (library) | Select / Back | Tab |
+| Jump to the previous or next letter (library) | LB / RB | Page Up / Page Down |
+| Go back or forward by one page (library) | LT / RT | |
+| Open the main menu (library) | Start | Esc |
 
 ## The library
 
-The start page lists every game found in your ROM folders. Each row shows the system (`CD` or `MVS` for
-cartridges), the title and the translation status:
+Select a game and press **A** to play. The title line shows the active filter and game count. Press **Select**
+to cycle through all games, favourites, recently played, Neo Geo CD, AES/MVS cartridges, native, and
+untranslated games. Favourites have a `*` next to the title.
 
 | Status | Meaning |
 |---|---|
-| *native* | translated; the game runs as compiled code |
-| *translating* / *queued* | the translation is running or waiting |
-| *interpreter* | not translated yet; the game plays in the interpreter (works, uses more CPU) |
-| *failed* | the translation failed; the game options show why (*Error*) and offer *Translate again* |
+| *Native* | The game has a compiled library. |
+| *Translating* / *Queued* | Translation is running or waiting. |
+| *Interpreter* | The game has no compiled library yet and can still be played. |
+| *Failed* | The build failed. Open *Game Options → Info → Error* for details. |
 
-- **A** starts the selected game.
-- **Y** or **right** opens its [game options](#game-options-and-game-settings).
-- **X** switches the filter: all games, favourites, recently played, Neo Geo CD, AES/MVS cartridges, native,
-  not translated. The title line shows the filter and how many games it lists.
-- **LB / RB** jump to the previous or next first letter.
-- **Start** (keyboard: Esc) opens the main menu.
-
-Favourites are marked with `*`.
+Highlight *Error* and press **A** to copy the path to `recomp.log`, which contains the full compiler or
+linker message if the build failed.
 
 ## Main menu and settings
 
-**Main menu** (Start in the library):
+- Use *Translate all games* to queue games without a native library. They build one at a time. A build in
+  progress can finish in the background after you quit the launcher.
+- Use *Rescan folders* after adding or removing ROM files outside the launcher.
+- Under *Updates*, choose *Check for updates*, then *Install and restart*. This works with the Linux
+  AppImage and portable Windows package. Wait for translations to finish before installing. The launcher
+  checks the download's SHA-256 checksum and restarts from the same path.
 
-| Entry | What it does |
+**Settings** saves your changes as you make them.
+
+| Entry | What it changes |
 |---|---|
-| Back to the games | closes the menu |
-| Translate all games | queues every game that has no native library yet; they are translated one after the other |
-| Settings | see below |
-| Rescan folders | looks for new or removed games in the ROM folders |
-| Quit launcher | closes the library; a translation that is running finishes in the background |
-
-**Settings** (*Main menu → Settings*):
-
-| Section / entry | Values | Notes |
-|---|---|---|
-| **ROM folders** | one row per folder | select a folder to remove it |
-| Add folder | folder browser | folders with CD images (`.chd`, `.cue`) and cartridge sets (`.zip`, MAME/FBNeo names) |
-| **Games** | | |
-| Default region | Japan, USA, Europe | language, texts and censorship; can be changed per game |
-| Cartridge system | Home (AES), Arcade (MVS) | see [Home and arcade mode](#home-mode-aes-and-arcade-mode-mvs); per game in the game settings |
-| Free play (arcade) | On, Off | arcade mode only: on = Start begins a game, off = insert coins first |
-| Window scale | 1×–8× | window size of games |
-| Start fullscreen | Off, On | library and games |
-| Controls | page | keys and gamepad buttons of both players, see [Controls](#controls) |
-| Text size | Small, Medium, Large | size of the library text |
-| My presets folder | folder browser | an extra folder with your own RetroArch slang shader presets |
-
-All settings are saved immediately.
+| Add folder | Add folders with CD images (`.chd`, `.cue`), MAME or FBNeo cartridge sets (`.zip`), or `.neo` files. The browser starts beside the launcher EXE or AppImage. On Windows, use *Drives* to switch drives. Select an existing folder to remove it from the list. |
+| Default region | Japan, USA or Europe. This can affect language, text and censorship. |
+| Cartridge system / Free play (arcade) | See [Home and arcade mode](#home-mode-aes-and-arcade-mode-mvs). |
+| Auto-load last save state | Off by default. When on, starts each game from its newest usable save state. *Restart game* starts from the beginning. |
+| Window scale | Game window size, 1× to 8×. |
+| Picture width | The default [picture width](#display). |
+| Start fullscreen | Applies to the library and games. |
+| Fullscreen mode | Borderless (default) or Exclusive for the library and games. |
+| Controls | The default [keyboard and gamepad bindings](#controls). |
+| Text size | Small, Medium or Large. |
+| My presets folder | Add a RetroArch slang preset folder to the in-game preset browser. |
 
 ## Game options and game settings
 
-**Game options** (Y on a game):
+Open *Game Options* with **Y**. Use *Favourite* to mark the game, *Controls* to assign [per-game bindings](#controls),
+or *Play in interpreter* to play without its compiled code. The *Info* section shows the system, title
+details, set name, play time and last launch.
 
-| Entry | What it does |
+Use *Translate now* or *Translate again* to build the game's native library, and *Retranslate* to rebuild
+one. *Remove from queue* and *Cancel translation* appear when applicable.
+
+| Under Game Settings | What it changes |
 |---|---|
-| Play | starts the game |
-| Game settings | region, system and the game's soft DIP switches (below) |
-| Favourite | No, Yes |
-| Translate now / Translate again | builds the native library in the background (shown when the game is not native) |
-| Retranslate | rebuilds the native library (shown when the game is native) |
-| Remove from queue / Cancel translation | shown while the game waits for or is in translation |
-| Play in interpreter | starts the game without translated code (reference mode) |
-| Info | status, error (if failed), system, play time, last played, year, manufacturer, set name |
+| Region | Use the library default or pick Japan, USA or Europe. |
+| Picture width | Use *Global* to follow the library setting, or choose a width for this game. |
+| CPU speed | Original, 125%, 150%, 200% or 300%. Overclocking can reduce slowdown and change game timing. |
+| System | Home (AES) or Arcade (MVS) for cartridges. |
+| Soft DIPs | Options such as difficulty, lives, blood or continues. The choices depend on the game. |
 
-**Game settings** (*Game options → Game settings*):
-
-| Entry | Values | Notes |
-|---|---|---|
-| Region | Default, Japan, USA, Europe | *Default* follows *Settings → Default region* |
-| System | Default, Home (AES), Arcade (MVS) | cartridges only; *Default* follows *Settings → Cartridge system* |
-| *the game's soft DIPs* | as the game defines them | e.g. difficulty, lives, play time, blood, continue; read from the game itself, so they differ per game |
-| Reset to defaults | | back to the game's own defaults |
-
-The same region and soft DIP settings are also in the in-game menu (*Game settings*), where *Apply and restart*
-restarts the game with them.
+*Reset to defaults* restores these settings. In-game **Game Settings** also has region, CPU speed and
+soft DIPs. A CPU speed change takes effect immediately. Use *Apply and restart* for region and soft DIP changes.
 
 ## Playing
 
 ### Controls
 
-Default assignment (changeable under *Settings → Controls* or in the in-game menu):
-
-| Neo Geo | Player 1 keyboard | Player 2 keyboard | Gamepad |
+| Neo Geo input | Player 1 keyboard | Player 2 keyboard | Gamepad |
 |---|---|---|---|
-| Up / Down / Left / Right | arrow keys | I / K / J / L | D-pad |
+| Up / Down / Left / Right | Arrow keys | I / K / J / L | D-pad |
 | A / B / C / D | A / S / D / F | 7 / 8 / 9 / 0 | X / A / Y / B |
 | Start | Enter | 2 | Start |
 | Select | Backspace | 3 | Back / Select |
-| Coin (arcade mode) | 5 | 6 | – (Select inserts coins in arcade mode) |
-| A+B / C+D | – | – | RB / LB |
-| B+C, A+B+C | – | – | – |
+| Coin (MVS) | 5 | 6 | Select |
+| A+B / C+D | | | RB / LB |
 
-The first gamepad belongs to player 1, the second to player 2. The controls page has one page per player with
-a keyboard and a gamepad section: select a row, press A, then press the new key or button. *Reset player N*
-and *Reset all to defaults* restore the assignment above. Button combinations (A+B, C+D, B+C, A+B+C) can be
-put on a single key or button.
+Gamepads are assigned in connection order. To change a binding, open *Settings → Controls*, choose a player,
+select a keyboard or gamepad row, press **A**, then press the new key or button. You can bind A+B, C+D, B+C,
+A+B+C or A+B+C+D to one key or button. The reset options restore the defaults for one player or all players.
+
+To set a layout for one game, use *Game Options → Controls* in the library or *Controls → This game* in the
+in-game menu. The first edit copies the global bindings. Changes take effect immediately. *Use global controls*
+removes the override.
 
 ### Keys while playing
 
-| Key | Action |
+| Input | Action |
 |---|---|
-| Esc or F1 | open / close the in-game menu |
-| Gamepad Select + Start | open / close the in-game menu |
-| F5 / F8 | save / load the current save state slot |
-| F6 / F7 | previous / next save state slot |
-| Tab (hold) | fast forward |
-| F11 | fullscreen on / off |
-| F12 | screenshot (`neogeo-launcher_screenshot.ppm` in the current folder) |
+| Esc, F1, or gamepad Select + Start | Open or close the in-game menu. Guide/Home works if it is unassigned. |
+| F5 / F8 | Save / load the current state slot. |
+| F6 / F7 | Choose the previous / next state slot. |
+| Tab (hold) | Fast forward. |
+| F11 | Toggle fullscreen for this session. |
+| F12 | Save `neogeo-launcher_screenshot.ppm` in the current folder. |
 
 ## The in-game menu
 
-| Entry | What it does |
+*Save state* and *Load state* offer ten slots per game. Use left and right to select a slot, or press **A**
+to see the slot list with save times. *Volume* adjusts audio from 0% to 100%. *Controls* opens the global
+or per-game bindings, and *Game Settings* has region, CPU speed and soft DIPs.
+
+*Resume* closes the menu. *Restart game* starts the game over. *Quit to library* ends the current game,
+or closes the window if started directly from Steam or the command line. *Quit launcher* also closes the library.
+
+### Display
+
+| Entry | How to use it |
 |---|---|
-| Resume | back to the game |
-| Save state / Load state | 10 slots per game; left/right choose the slot, A opens the slot list (with the time of each save) |
-| Display | shader, picture and frame rate (below) |
-| Volume | 0–100 % |
-| Controls | the same pages as in the library settings |
-| Game settings | region and soft DIPs; *Apply and restart* |
-| Restart game | starts the game from the beginning |
-| Quit to library | ends the game (when started from the command line or Steam: closes it) |
-| Quit launcher | closes the game and the library |
-
-**Display:**
-
-| Section / entry | Values | Notes |
-|---|---|---|
-| **Shader** | Off, On | CRT shaders through librashader |
-| Preset | preset browser | the bundled crt-guest-advanced and crt-royale presets, and *My presets folder* |
-| Shader settings | page | *Panel & mask* (subpixel layout and the preset's mask options), *All parameters*, *Reset parameters* |
-| Save for | All games, This game | whether the shader choice is the default or only for this game |
-| **Picture** | | |
-| Scaling | Fit, Integer | integer = sharp whole-number scaling, with borders |
-| Aspect ratio | 4:3, Square pixels, Stretch | |
-| Filter | Sharp, Smooth | without shader |
-| Fullscreen | Off, On | saved for the library and all games |
-| Frame rate | Original (VRR), 60 Hz (vsync), Auto | original = 59.60 Hz (arcade mode 59.19 Hz) for VRR screens; 60 Hz = no tearing on any monitor, the game runs slightly faster; auto = original from 100 Hz displays up |
-| **Menu** | | |
-| Text size | Small, Medium, Large | |
+| Shader / Preset | Turn shaders on or off, then pick a bundled CRT preset or one from *My presets*. |
+| Shader settings | *Panel & mask* adjusts the subpixel layout and mask. Open *All parameters* for the full list, or use *Reset parameters*. |
+| Save for | Apply the shader choice to *All games* or *This game*. |
+| Default picture width / This game width | *Auto* uses the known cartridge width, or 320 pixels for CD games and unlisted sets. *304 pixels* crops eight pixels from each side before shaders. *320 pixels* is the default. *Global* follows the default width. |
+| Scaling / Fullscreen scale | Choose *Fit* to fill the available area or *Integer* for whole-number scaling. For a smaller picture in fullscreen, select *Integer* and set a cap from 1× to 20×. The cap applies with *4:3* or *Square pixels*. *Auto* uses the largest scale that fits. |
+| Aspect ratio | 4:3, Square pixels or Stretch. |
+| Filter | Sharp or Smooth when shaders are off. |
+| Fullscreen | Saves the fullscreen setting for the library and games. |
+| Fullscreen mode | Shared by the library and games. Exclusive uses the current display's desktop resolution and refresh rate. On Wayland or if exclusive mode fails, the launcher uses Borderless. F11 uses the selected mode. |
+| Frame rate | *Original (VRR)* runs at 59.60 Hz, or 59.19 Hz in arcade mode. *60 Hz (vsync)* prevents tearing and runs the game slightly faster. *Auto* uses the original rate on displays of 100 Hz and above, and 60 Hz otherwise. |
+| Text size | Small, Medium or Large for the library and in-game menus. |
 
 ## Home mode (AES) and arcade mode (MVS)
 
-Cartridge games run in one of two modes:
+Cartridges default to **Home (AES)**. **Arcade (MVS)** has the attract loop, title countdown and credits of
+the arcade board. Game options and difficulty can differ between modes. Set the default under
+*Settings → Cartridge system* or change one game under *Game Options → Game Settings → System*. The change
+takes effect the next time you start the game. CD discs always run in Neo Geo CD mode.
 
-- **Home mode (AES)**, the default: as on the home console. Games use their home versions (e.g. options menus,
-  unlimited or selectable continues).
-- **Arcade mode (MVS)**: as on an arcade board. The attract mode shows *insert coin*, a coin brings up the title
-  screen with its countdown, starting and continuing costs credits. Some games differ: difficulty, texts,
-  endings, how-to-play screens.
+*Free play (arcade)* is on by default, so Start begins a game. Turn it off under *Settings* to use coins
+and credits. Coin slot 1 gives one credit per coin and slot 2 gives two. The launcher saves the arcade
+board's backup data per game. Save states load in the mode they were made in. The MVS test, bookkeeping
+and coin settings menus are unavailable.
 
-Neo Geo CD discs always run as Neo Geo CD.
+### Kizuna Encounter
 
-Where to choose: *Settings → Cartridge system* for all games, *Game options → Game settings → System* for one
-game. A change takes effect the next time the game starts.
+The library identifies the board by the program ROM and lists the standard and *4 Way Battle Version*
+entries from the same ZIP or `.neo` file. In four-player mode, players 1 and 3 share one station and
+players 2 and 4 share the other. Start with player 1 or 2 and choose a team size in the game. Players 3
+and 4 can also have keyboard bindings. Settings and save states are separate for each version.
 
-In arcade mode:
+### BIOS file (optional)
 
-- **Free play** (default on): Start begins a game, no coins needed. With free play off, insert coins with *Coin*
-  (keys 5 / 6) or *Select*; coin slot 1 gives 1 credit per coin, coin slot 2 gives 2.
-- High scores and other data the game keeps in the board's backup memory are kept per game.
-- Save states made in arcade mode load only in arcade mode, and home mode states only in home mode.
-- Not reproduced: the MVS BIOS menus (test mode, bookkeeping, coin settings).
+The launcher has built-in system functions. It reads picture and lookup-table data from a BIOS file
+when one is available. BIOS code never runs.
+
+For cartridges, the launcher checks the game's ZIP, then `neogeo.zip` and `aes.zip` beside the game,
+then loose files in that folder or up to two levels above. Accepted files are checked by checksum.
+
+| File | Data |
+|---|---|
+| `sp-s2.sp1`, `sp-s.sp1`, `sp-e.sp1` | MVS BIOS logo and lookup tables |
+| `neo-epo.bin` (loose files may be named `neo-epo.sp1`) | Export AES BIOS logo and lookup tables |
+| `sfix.sfix` | BIOS font, used for the US arcade warning |
+| `000-lo.lo` | Sprite zoom table. The launcher uses an approximation when it is absent. |
+
+With compatible data, games that rely on the BIOS logo show it at power-on and between arcade demos.
+Start skips the home logo. In arcade mode, a coin skips the logo or regional warning.
+Games with their own logo show it either way. Region, soft DIPs and free play follow the launcher settings.
+UniBIOS menus and cheats are unavailable.
+
+For CD games, put `neocd_z.rom` or `neocd.bin` beside the image or up to two folders above it. The launcher
+then checks the working directory and its BIOS subfolders. Use `--bios <file>` to select a CD BIOS data
+file explicitly. The launcher generates its own tables if it finds no usable file.
 
 ## Command line
 
-```
-neogeo-launcher                          the library
-neogeo-launcher <game> [options]         start one game directly
-neogeo-launcher --version                print the version
-```
+Run the launcher without arguments to open the library, pass a game path to play directly, or use
+`--version` to print the version. On Windows use `neogeo-launcher.exe`. On Linux you can use the AppImage
+in place of `neogeo-launcher`.
 
-`<game>` is a cartridge set (`mslug.zip`) or a disc image (`.chd` or `.cue`), with its full path. On Windows the
-program is `neogeo-launcher.exe`, on Linux the AppImage (`./NeoGeoLauncher-<version>-x86_64.AppImage <game>`).
-
-A game started this way uses everything set in the library: region, system, soft DIPs, shader, controls,
-display settings and the translated game (an untranslated game plays in the interpreter and is translated in
-the background, as from the library). Play time counts as well. Options given on the command line win over the
-saved settings for this start only:
+Direct launches use your saved settings and compiled library, and count towards play time. Games
+without a compiled library run in the interpreter and translate in the background. Command-line options
+override settings for that run.
 
 | Option | Meaning |
 |---|---|
-| `--fullscreen` | start in fullscreen |
-| `--scale N` | window scale (1–8) |
-| `--region jp\|us\|eu` | region |
-| `--aes` / `--mvs` | home mode / arcade mode (cartridges) |
-| `--free-play 0\|1` | free play off / on (arcade mode) |
-| `--dip N=V` | soft DIP setting N to choice V, both counted from 0 (`OPT` lines of `--print-dips`) |
-| `--count N=V` | soft DIP number N (lives, play time …) to value V (`COUNT` lines of `--print-dips`) |
-| `--interpreter` | play without the translated code |
-| `--no-auto-recomp` | do not translate in the background |
-| `--save-dir <folder>` | folder for memory card and arcade backup data |
-| `--print-dips` | list the game's soft DIP switches and exit |
-| `--export-neo <file>` | write the cartridge set as a `.neo` file (Geolith/NeoSD layout) and exit |
+| `--fullscreen` | Start in fullscreen. |
+| `--scale N` | Set the window scale from 1 to 8. |
+| `--region jp\|us\|eu` | Pick the console region. |
+| `--aes` / `--mvs` | Choose home or arcade mode for cartridges. |
+| `--four-player` | Select the Kizuna Encounter four-player board. |
+| `--free-play 0\|1` | Turn arcade free play off or on. |
+| `--cpu-speed PERCENT` | Set CPU speed from 100% (original) to 400%. |
+| `--dip N=V` | Set soft DIP option N to choice V. Both start at 0. See the `OPT` lines of `--print-dips`. |
+| `--count N=V` | Set soft DIP counter N to value V. See the `COUNT` lines of `--print-dips`. |
+| `--interpreter` | Play without compiled code. |
+| `--no-auto-recomp` | Skip background translation. |
+| `--bios <file>` | Use an explicit CD BIOS data file. |
+| `--save-dir <folder>` | Choose the memory card and arcade backup folder. |
+| `--print-dips` | List the game's soft DIP switches and exit. |
+| `--export-neo <file>` | Export a cartridge set as a Geolith/NeoSD `.neo` file and exit. |
 
-Examples:
+### Examples
 
-```
-neogeo-launcher ~/roms/neogeo/mslug.zip --fullscreen
+```text
+./NeoGeoLauncher-0.18-x86_64.AppImage ~/roms/neogeo/mslug.zip --fullscreen
 neogeo-launcher ~/roms/neogeo/kof98.zip --mvs --free-play 0
-neogeo-launcher "D:\ROMs\Neo Geo CD\Samurai Shodown RPG.chd" --region us
+neogeo-launcher.exe "D:\ROMs\Neo Geo CD\Metal Slug.chd" --region us
 ```
-
-Leave the game with the in-game menu (*Quit to library* or *Quit launcher*) or by closing the window.
 
 ## Steam and other frontends
 
-Every game can get its own Steam entry (or an entry in Playnite, LaunchBox, ES-DE, Lutris …) by starting the
-launcher with the game as argument.
+Add the launcher as a non-Steam game via *Games → Add a Non-Steam Game to My Library → Browse*. Pick
+`neogeo-launcher.exe` on Windows or the executable AppImage on Linux. On Steam Deck, do this in Desktop Mode
+and set the file picker to *All files*.
 
-**Steam on Windows**
+In the shortcut's *Properties*, set the name to the game's title and put its full path in quotes under
+*Launch options*. For example, `"D:\ROMs\NeoGeo\mslug.zip" --fullscreen`. Repeat for each game. On Linux and
+Steam Deck, leave *Force the use of a specific Steam Play compatibility tool* off so the AppImage runs directly.
 
-1. *Games → Add a Non-Steam Game to My Library → Browse…* and choose `neogeo-launcher.exe`.
-2. Right-click the new entry → *Properties*:
-   - rename it to the game's title,
-   - *Launch options*: the game's full path in quotes, e.g. `"D:\ROMs\NeoGeo\mslug.zip" --fullscreen`.
-3. Repeat for each game (add the launcher again for every entry).
-
-**Steam on Linux and Steam Deck**
-
-1. Make the AppImage executable once (`chmod +x`, or *Properties → Allow executing* in the file manager).
-2. In desktop mode: *Games → Add a Non-Steam Game to My Library → Browse…*, choose the AppImage (set the file
-   type filter to *All files*).
-3. *Properties*: rename the entry, *Launch options* `"/home/<you>/roms/neogeo/mslug.zip" --fullscreen`.
-4. Under *Compatibility*, leave *Force the use of a specific Steam Play compatibility tool* **off** – the
-   AppImage is a Linux program and must not run through Proton.
-
-Tips:
-
-- The in-game menu opens with **Select + Start** on the gamepad, so Steam Big Picture and the Steam Deck need
-  no keyboard. If Steam Input remaps the gamepad, set the entry's controller layout to *Gamepad*.
-- Translate the games once in the library (*Main menu → Translate all games*) before adding them, so they
-  start native right away.
-- Box art: Steam's *Manage → Set custom artwork* or tools such as SteamGridDB take any picture.
+In Big Picture or Gaming Mode, **Select + Start** opens the in-game menu. If Steam Input remaps the buttons,
+try the *Gamepad* layout. To compile the games before launching from Steam, use *Translate all games* in the library.
+Playnite, LaunchBox, ES-DE and Lutris can also start the launcher with a game path.
 
 ## Files and folders
 
 | What | Linux | Windows (inside the launcher folder) |
 |---|---|---|
-| Settings (`launcher.ini`, per game `games/<set>.ini`) | `~/.config/neogeo-launcher` | `user\config\neogeo-launcher` |
+| Settings (`launcher.ini`, per-game `games/<set>.ini`) | `~/.config/neogeo-launcher` | `user\config\neogeo-launcher` |
 | Save states, memory cards, arcade backup data (`mvs/`) | `~/.local/share/neogeo-launcher` | `user\data\neogeo-launcher` |
-| Translated games, `launcher.log` | `~/.cache/neogeo-launcher` | `user\cache\neogeo-launcher` |
+| Translations and `launcher.log` | `~/.cache/neogeo-launcher` | `user\cache\neogeo-launcher` |
 
-Deleting the cache folder only removes translations (they are made again); settings and save states stay.
+Deleting the cache removes translations and logs. Settings and saves live in separate folders.
 
-## Where is …?
-
-| I want to … | Go to |
-|---|---|
-| add a ROM folder | *Start → Settings → Add folder* |
-| play a cartridge as arcade version | *Settings → Cartridge system* (all games) or *Game options → Game settings → System* |
-| play with coins and credits | *Settings → Free play (arcade) → Off* |
-| change difficulty, lives, blood … | *Game options → Game settings*, or in game *Game settings* |
-| change language / censorship | *Game settings → Region* (or *Settings → Default region*) |
-| switch the CRT shader | in game: *Display → Shader / Preset* |
-| remove tearing | in game: *Display → Frame rate → 60 Hz (vsync)* |
-| assign keys or buttons | *Settings → Controls*, or in game *Controls* |
-| translate everything in advance | *Start → Translate all games* |
-| see why a translation failed | *Game options → Info → Error* |
-| start a game from Steam | [Steam and other frontends](#steam-and-other-frontends) |
+For a **portable AppImage**, create folders beside it with the same filename plus `.home` and `.config`,
+or run it once with `--appimage-portable-home` and once with `--appimage-portable-config`. Settings go in
+`.config`. Saves and translations go under `.home` unless your environment sets `XDG_DATA_HOME` or
+`XDG_CACHE_HOME` to another path.

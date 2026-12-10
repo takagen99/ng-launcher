@@ -25,6 +25,22 @@ extern double ngl_master_clock;
 #define YM_CLOCK          (MASTER_CLOCK / 3)
 #define LINES_PER_FRAME   264
 #define M68K_CYC_PER_LINE 768          /* 384 Pixel * 2 */
+/* optional 68000 overclock (per game setting, off = 100 %): the 68000 gets ngl_cyc_line cycles per line, video,
+   timer, sound and Z80 keep the real timing. Positions handed to them are line positions in real 68000 cycles
+   (0..767); ngl_pos_of / ngl_raw_of convert from / to the 68000's own cycles. */
+extern int ngl_cyc_line;
+static inline int ngl_pos_of(int raw)
+{
+    if (ngl_cyc_line == M68K_CYC_PER_LINE) return raw;
+    int64_t n = (int64_t)raw * M68K_CYC_PER_LINE;
+    return (int)(n >= 0 ? n / ngl_cyc_line : -((-n + ngl_cyc_line - 1) / ngl_cyc_line));
+}
+static inline int ngl_raw_of(int pos)   /* first own cycle at or after line position pos (pos >= 0) */
+{
+    if (ngl_cyc_line == M68K_CYC_PER_LINE) return pos;
+    return (int)(((int64_t)pos * ngl_cyc_line + M68K_CYC_PER_LINE - 1) / M68K_CYC_PER_LINE);
+}
+void ngl_set_cpu_speed(int percent);   /* 100 = original; takes effect at the next line */
 #define Z80_CYC_PER_LINE  256
 #define SCREEN_W          320
 #define SCREEN_H          224
@@ -34,7 +50,8 @@ extern double ngl_master_clock;
 /* --- input bits (active high, internal) ---------------------------------- */
 enum { IN_UP = 1, IN_DOWN = 2, IN_LEFT = 4, IN_RIGHT = 8,
        IN_A = 16, IN_B = 32, IN_C = 64, IN_D = 128 };
-enum { ST_P1START = 1, ST_P1SELECT = 2, ST_P2START = 4, ST_P2SELECT = 8 };
+enum { ST_P1START = 1, ST_P1SELECT = 2, ST_P2START = 4, ST_P2SELECT = 8,
+       ST_P3START = 0x10, ST_P4START = 0x40 };
 
 enum { SYS_CD = 0, SYS_AES = 1 };   /* Neo Geo CD or cartridge (HLE AES, or HLE MVS in arcade mode) */
 
@@ -43,6 +60,9 @@ enum { SYS_CD = 0, SYS_AES = 1 };   /* Neo Geo CD or cartridge (HLE AES, or HLE 
  * (backup RAM with the credits, BIOS timers) is saved by hle_state() when the arcade mode is on. */
 extern bool    ngl_mvs;            /* cartridge runs as on an MVS board: coins, credits, title screen */
 extern bool    ngl_free_play;      /* hardware DIP 7: start without credits */
+extern bool    ngl_ftc1b;          /* four-player JAMMA splitter attached to the MVS board */
+extern uint8_t ngl_ftc1b_ctrlsel;  /* controller output latch */
+extern uint8_t ngl_in_p3, ngl_in_p4;
 extern uint8_t ngl_in_coin;        /* bit 0 coin slot 1, bit 1 coin slot 2 (active high, like in_p1) */
 extern uint8_t ngl_sram[0x10000];  /* MVS backup RAM $D00000-$D0FFFF */
 extern bool    ngl_sram_locked;    /* $3A000D locks it against writes, $3A001D unlocks */
@@ -178,6 +198,10 @@ int  widescreen_backgrounds(WideBackground *out, int max);   /* those in the las
 
 /* video.c */
 void video_init(const char *lo_rom_path);
+void video_line_begin(void);              /* start of a raster line (VRAM write log) */
+void video_line_end(int vpos, uint32_t *framebuf);   /* output vpos, render vpos+1, parse vpos+2 */
+void video_log_irq(int px);                /* diagnostics (NGL_LSPCLOG): timer interrupt raised */
+void video_pal_log(int bank, int idx);     /* before a palette write: time it within the line */
 void video_render_line(int vpos, uint32_t *fb);
 uint16_t video_lspc_read(uint32_t a);
 void video_lspc_write(uint32_t a, uint16_t v);
@@ -188,7 +212,11 @@ uint32_t video_color(uint16_t c);
 bool   disc_open(const char *cue_or_bin);
 long   disc_file_size(const char *name);
 long   disc_read_file(const char *name, uint8_t *dst, long max);
+bool   disc_read_sector(uint32_t lba, uint8_t *out);
+void   disc_root_info(uint32_t *lba, uint32_t *sectors);
 int    disc_track_count(void);
+uint32_t disc_track_lba(int track);            /* logical INDEX 01; track count + 1 is the lead-out */
+void   cd_dma_reset(void);
 bool   disc_track_info(int track, uint32_t *lba, uint32_t *frames);
 size_t disc_read_audio(uint32_t lba, uint32_t nframes, int16_t *out);
 uint32_t disc_id(void);
@@ -196,7 +224,10 @@ int    disc_file_count(void);
 const char *disc_file_name(int i);
 
 /* cart.c */
-bool     cart_load(const char *zip_path);
+bool     cart_load(const char *path, int four_player);   /* -1: use the conventional set name for board selection */
+const char *cart_set_name(void);               /* MAME set name of the loaded cartridge (.neo: identified) */
+const char *cart_settings_set(void);           /* canonical settings key for a recognized board variant, or NULL */
+const char *cart_canonical_set(const char *set); /* canonical name for a known ZIP alias */
 uint32_t cart_bank_offset(void);
 void     cart_set_bank(uint32_t n);
 void     cart_set_bank_base(uint32_t base);
@@ -204,10 +235,10 @@ uint32_t cart_id(void);
 void     hle_print_dips(void);
 size_t   hle_dips_text(char *buf, size_t n);
 const char *cart_title(const char *set, const char **year, const char **maker);
-bool     cart_probe(const char *zip_path);
+bool     cart_probe(const char *path, bool *kizuna);
 /* cart_prot.c */
 bool     cart_prot_known(const char *set);
-void     cart_prot_load(const char *set);
+void     cart_prot_load(const char *set, bool decrypted);
 extern int cart_fix_banktype;
 void     cart_prot_reset(void);
 bool     cart_prot_read16(uint32_t a, uint16_t *v);
@@ -220,6 +251,10 @@ bool hle_load_file(const char *name, int bank, uint32_t offset);
 void hle_frame(void);
 void hle_watchdog_kick(void);              /* the 68000 wrote $300001 */
 bool hle_watchdog_line(void);              /* once per raster line; true after a watchdog reset */
+void hle_load_cart_bios(const char *game_zip);   /* optional cartridge BIOS from the user's files */
+void hle_bios_set_header(void);
+const uint8_t *hle_board_fix(void);             /* the BIOS's sfix while $3A000B selects it, else NULL */
+extern bool ngl_fix_board;
 bool hle_load_bios_data(const char *path); /* NULL/invalid -> generate tables */   /* once per frame (CD-DA mailbox) */
 
 /* hd.c (STUDIO): HD replacement of one picture on the screen (KOF98's win portraits). A game module's frame hook
@@ -255,6 +290,12 @@ void sound_init(void);
 void sound_reset_z80(void);
 void sound_run_line(void);              /* one raster line of Z80 + YM */
 void sound_write_cmd(uint8_t cmd);
+void sound_write_cmd_at(uint8_t cmd, int pos68k);   /* 68000 write: reaches the Z80 at that point of the line */
+int  ngl_line_pos(void);                           /* 68000 cycle position in the current line (end of the
+                                                      current instruction), the same in both execution modes */
+int  ngl_musashi_insn_pos(void);
+extern int ngl_seg_break;                          /* set: the 68000 run stops after the current instruction */
+void ngl_seg_request_break(void);                  /* the next line event changed (raster timer write) */
 int  sound_fetch(int16_t *out, int max_frames); /* 44.1 kHz Stereo */
 int  sound_output_rate(void);
 void sound_end_frame(void);

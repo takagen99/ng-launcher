@@ -10,8 +10,11 @@
  * BIOS files in the same ZIP (sp1, sfix, sm1, lo, rom, bin, 1024) are skipped. P-ROMs are stored word-wise
  * byte-swapped in MAME sets, with a 2 MiB P1 often also with swapped halves (ROM_CONTINUE). Instead of a
  * table per game the loader checks the header: "NEO-GEO" at $100 of the first MB (68k view) must match,
- * otherwise the halves are swapped. */
+ * otherwise the halves are swapped.
+ * .neo files (NeoBuilder format: 4 KiB header, then P S M V1 V2 C, decrypted, P-ROM byte-swapped per word) are
+ * matched to a MAME set by the CRC32 of the files in the MAME load table, otherwise by NGH (encrypted sets). */
 #include "ngcd.h"
+#include "platform.h"
 #include "miniz.h"
 #include "recomp_rt.h"
 #include <stdlib.h>
@@ -89,11 +92,44 @@ typedef struct { const char *file; uint8_t region; uint32_t src, dst, len, crc; 
 typedef struct { const char *name; uint32_t size[4]; int first, count; } CartLayout;
 #include "cart_layouts.inc"
 
+/* Kizuna's two board configurations share the same ROMs. Accept the descriptive
+   ZIP name as an alias for the separate 4-player set. */
+const char *cart_canonical_set(const char *set)
+{
+    return strcasecmp(set, "kizuna4way") == 0 ? "kizuna4p" : set;
+}
+
+static bool cart_uses_ftc1b(const char *set)
+{
+    return strcasecmp(cart_canonical_set(set), "kizuna4p") == 0;
+}
+
 static const CartLayout *find_layout(const char *set)
 {
     for (size_t i = 0; i < sizeof cart_layouts / sizeof *cart_layouts; i++)
         if (!strcasecmp(cart_layouts[i].name, set)) return &cart_layouts[i];
     return NULL;
+}
+
+/* Kizuna's shared program ROM, in the two layouts used by ZIP and NeoBuilder. */
+#define KIZUNA_P_SIZE 0x200000
+#define KIZUNA_ZIP_P_CRC 0x75d2b3deu
+#define KIZUNA_NEO_P_CRC 0x4b14a16fu
+
+static bool kizuna_zip_program(uint64_t size, uint32_t crc)
+{
+    return size == KIZUNA_P_SIZE && crc == KIZUNA_ZIP_P_CRC;
+}
+
+static const char *cart_stem(const char *path, char stem[64])
+{
+    const char *base = strrchr(path, '/');
+    base = base ? base + 1 : path;
+    const char *backslash = strrchr(base, '\\');
+    if (backslash) base = backslash + 1;
+    const char *dot = strrchr(base, '.');
+    snprintf(stem, 64, "%.*s", dot ? (int)(dot - base) : (int)strlen(base), base);
+    return cart_canonical_set(stem);
 }
 
 static Part *find_part(Part *pt, int np, const char *file)
@@ -153,12 +189,20 @@ static uint8_t *concat(Part *pt, int np, int kind, uint32_t *size)
     return d;
 }
 
+static bool is_neo(const char *path)
+{
+    size_t n = strlen(path);
+    return n > 4 && !strcasecmp(path + n - 4, ".neo");
+}
+static bool neo_header(FILE *f, uint32_t sz[6], uint32_t *ngh, char *name);
+
 typedef struct { const char *name, *parent, *year, *maker, *title; } CartTitle;
 #include "cart_titles.inc"
 
 /* Library view: metadata of a set (MAME GAME() line); NULL if unknown. */
 const char *cart_title(const char *set, const char **year, const char **maker)
 {
+    set = cart_canonical_set(set);
     for (size_t i = 0; i < sizeof cart_titles / sizeof cart_titles[0]; i++)
         if (!strcasecmp(cart_titles[i].name, set)) {
             if (year) *year = cart_titles[i].year;
@@ -170,21 +214,26 @@ const char *cart_title(const char *set, const char **year, const char **maker)
 
 /* Library view: cheap check whether a ZIP is a Neo Geo cartridge set (central directory only, nothing is
  * unpacked): known MAME layout, or at least one P-ROM and one C-ROM file. BIOS archives are rejected. */
-/* STUDIO: file name of a path with '/' or '\' separators (Windows paths from the command line) */
-static const char *path_base(const char *p)
+bool cart_probe(const char *zip_path, bool *kizuna)
 {
-    const char *b = p;
-    for (const char *q = p; *q; q++) if (*q == '/' || *q == '\\') b = q + 1;
-    return b;
-}
-
-bool cart_probe(const char *zip_path)
-{
-    const char *base = path_base(zip_path);
-    char set[64]; snprintf(set, sizeof set, "%s", base);
-    char *dot = strrchr(set, '.'); if (dot) *dot = 0;
-    if (!strcasecmp(set, "neogeo") || !strcasecmp(set, "neocdz") || !strcasecmp(set, "aes")) return false;
-    if (find_layout(set)) return true;
+    *kizuna = false;
+    if (is_neo(zip_path)) {
+        FILE *f = plat_fopen(zip_path, "rb");
+        uint32_t sz[6], ngh;
+        bool ok = f && neo_header(f, sz, &ngh, NULL);
+        if (ok && ngh == 0x216 && sz[0] == KIZUNA_P_SIZE) {
+            uint8_t buf[8192];
+            mz_ulong crc = MZ_CRC32_INIT;
+            size_t remaining = sz[0];
+            while (remaining && fread(buf, 1, sizeof buf, f) == sizeof buf) {
+                crc = mz_crc32(crc, buf, sizeof buf);
+                remaining -= sizeof buf;
+            }
+            *kizuna = remaining == 0 && crc == KIZUNA_NEO_P_CRC;
+        }
+        if (f) fclose(f);
+        return ok;
+    }
     mz_zip_archive z;
     memset(&z, 0, sizeof z);
     if (!mz_zip_reader_init_file(&z, zip_path, 0)) return false;
@@ -192,18 +241,33 @@ bool cart_probe(const char *zip_path)
     for (mz_uint i = 0; i < mz_zip_reader_get_num_files(&z); i++) {
         mz_zip_archive_file_stat st;
         if (!mz_zip_reader_file_stat(&z, i, &st) || st.m_is_directory) continue;
+        *kizuna |= kizuna_zip_program(st.m_uncomp_size, st.m_crc32);
         int num, k = classify(st.m_filename, &num);
         if (k == K_P && num >= 1) have_p = true;
         if (k == K_C) have_c = true;
     }
     mz_zip_reader_end(&z);
-    return have_p && have_c;
+    char stem[64];
+    const char *set = cart_stem(zip_path, stem);
+    if (*kizuna) return true;
+    if (!strcasecmp(set, "neogeo") || !strcasecmp(set, "neocdz") || !strcasecmp(set, "aes")) return false;
+    return find_layout(set) || (have_p && have_c);
 }
 
 bool cart_have_lo;   /* 000-lo.lo loaded from the set (video_init then keeps ng->zoomy) */
-
-bool cart_load(const char *zip_path)
+static char cart_set[64];
+static bool cart_kizuna;
+const char *cart_set_name(void) { return cart_set; }
+const char *cart_settings_set(void)
 {
+    return cart_kizuna ? (ngl_ftc1b ? "kizuna4way" : "kizuna") : NULL;
+}
+static bool neo_load(const char *path, int four_player);
+static bool cart_finish(const char *how);
+
+bool cart_load(const char *zip_path, int four_player)
+{
+    if (is_neo(zip_path)) return neo_load(zip_path, four_player);
     mz_zip_archive z;
     memset(&z, 0, sizeof z);
     if (!mz_zip_reader_init_file(&z, zip_path, 0)) { port_log("cart: %s is not a readable ZIP\n", zip_path); return false; }
@@ -223,11 +287,17 @@ bool cart_load(const char *zip_path)
     mz_zip_reader_end(&z);
     qsort(pt, (size_t)np, sizeof *pt, cmp_part);
 
-    char set[64]; {
-        const char *b = path_base(zip_path);
-        snprintf(set, sizeof set, "%s", b);
-        char *dot = strrchr(set, '.'); if (dot) *dot = 0;
+    char stem[64];
+    const char *set = cart_stem(zip_path, stem);
+    for (int i = 0; i < np; i++) {
+        if (!kizuna_zip_program(pt[i].size, pt[i].crc)) continue;
+        bool board = four_player >= 0 ? four_player != 0 : cart_uses_ftc1b(set);
+        set = board ? "kizuna4p" : "kizuna";
+        cart_kizuna = true;
+        ngl_ftc1b = board;
+        break;
     }
+    snprintf(cart_set, sizeof cart_set, "%s", set);
     bool ok = true, have_s = false, sma = false, known = cart_prot_known(set);
     for (int i = 0; i < np; i++) { have_s |= pt[i].kind == K_S; sma |= pt[i].kind == K_SMA; }
     if (known) have_s = true, sma = false;
@@ -293,7 +363,7 @@ bool cart_load(const char *zip_path)
     if (ok && by_table) {                                 /* decryption/protection (cart_prot.c), then the
                                                              header */
         if (!ng->fix_size) ng->fix_size = 0x20000;
-        cart_prot_load(set);
+        cart_prot_load(set, false);
         if (!header_ok(ng->prom, ng->prom_size)) {
             port_log("cart: P-ROM without NEO-GEO header (table):");
             for (int k = 0; k < 16; k++) port_log(" %02x", ng->prom[0x100 + k]);
@@ -305,16 +375,198 @@ bool cart_load(const char *zip_path)
     if (ok && lo && lo->size >= sizeof ng->zoomy) { memcpy(ng->zoomy, lo->data, sizeof ng->zoomy); cart_have_lo = true; }
     for (int i = 0; i < np; i++) free(pt[i].data);
     if (!ok) return false;
+    return cart_finish(by_table ? "MAME layout" : "layout by extension");
+}
 
+static bool cart_finish(const char *how)
+{
     ng->sys = SYS_AES;
     ng->ngh = rd16(ng->prom + 0x108);
     memset(ng->ram, 0, sizeof ng->ram);
     memcpy(ng->ram, ng->prom, ng->prom_size < 0x100000 ? ng->prom_size : 0x100000);
     cart_set_bank(0);
-    port_log("cart: %s, NGH %03x, P %u KiB, C %u KiB, V-A %u KiB, V-B %u KiB, M1 %u KiB\n", by_table ? "MAME layout" : "layout by extension", ng->ngh,
+    port_log("cart: %s, NGH %03x, P %u KiB, C %u KiB, V-A %u KiB, V-B %u KiB, M1 %u KiB\n", how, ng->ngh,
              ng->prom_size >> 10, ng->crom_size >> 10, ng->vroma_size >> 10,
              ng->vromb == ng->vroma ? 0 : ng->vromb_size >> 10, ng->m1_size >> 10);
     return true;
+}
+
+/* ---------- .neo files ---------------------------------------------------------------------------------------
+ * The data of a MAME file is put back together from the loaded regions (the inverse of apply_layout) and compared
+ * with the CRC32 of the load table. Results are cached per (region, segments): most sets share their layout. */
+typedef struct { uint8_t region; uint32_t src[8], dst[8], len[8]; int n; uint32_t crc; bool ok; } NeoCrc;
+static NeoCrc neo_cache[256];
+static int neo_ncache;
+
+static bool region_byte(int region, uint32_t dst, uint32_t k, uint8_t *b)
+{
+    uint32_t a;
+    switch (region) {
+    case 0: a = dst + (k ^ 1); if (a >= ng->prom_size) return false; *b = ng->prom[a]; return true;
+    case 4: a = dst + ((k >> 1) << 2) + ((k & 1) ^ 1); if (a >= ng->prom_size) return false; *b = ng->prom[a]; return true;
+    case 1: a = (dst & ~1u) + 2 * k + (dst & 1); if (a >= ng->crom_size) return false; *b = ng->crom[a]; return true;
+    case 2: a = dst + k; if (a >= ng->vroma_size) return false; *b = ng->vroma[a]; return true;
+    case 3: a = dst + k; if (a >= ng->vromb_size || ng->vromb == ng->vroma) return false; *b = ng->vromb[a]; return true;
+    }
+    return false;
+}
+
+/* one MAME file of layout L (all its load entries); true if the loaded data has its CRC32 */
+static bool neo_file_ok(const CartLayout *L, int first)
+{
+    const CartLoad *e0 = &cart_loads[L->first + first];
+    NeoCrc c; memset(&c, 0, sizeof c);
+    c.region = e0->region; c.crc = e0->crc;
+    uint32_t size = 0;
+    for (int i = first; i < L->count; i++) {
+        const CartLoad *e = &cart_loads[L->first + i];
+        if (strcmp(e->file, e0->file) || e->crc != e0->crc) continue;
+        if (c.n == 8 || e->region != e0->region) return false;
+        c.src[c.n] = e->src; c.dst[c.n] = e->dst; c.len[c.n] = e->len; c.n++;
+        if (e->src + e->len > size) size = e->src + e->len;
+    }
+    for (int i = 0; i < neo_ncache; i++) {
+        NeoCrc *x = &neo_cache[i];
+        if (x->region == c.region && x->crc == c.crc && x->n == c.n && !memcmp(x->src, c.src, sizeof c.src) &&
+            !memcmp(x->dst, c.dst, sizeof c.dst) && !memcmp(x->len, c.len, sizeof c.len)) return x->ok;
+    }
+    uint8_t *buf = calloc(1, size ? size : 1);
+    bool ok = buf != NULL;
+    for (int j = 0; ok && j < c.n; j++)
+        for (uint32_t k = 0; k < c.len[j]; k++) if (!region_byte(c.region, c.dst[j], k, &buf[c.src[j] + k])) { ok = false; break; }
+    c.ok = ok && (uint32_t)mz_crc32(MZ_CRC32_INIT, buf, size) == c.crc;
+    free(buf);
+    if (neo_ncache < (int)(sizeof neo_cache / sizeof *neo_cache)) neo_cache[neo_ncache++] = c;
+    return c.ok;
+}
+
+/* bytes of the region an entry fills: [*a, *b) */
+static void entry_span(const CartLoad *e, uint32_t *a, uint32_t *b)
+{
+    *a = e->region == 1 ? e->dst & ~1u : e->region == 4 ? e->dst & ~3u : e->dst;
+    *b = *a + (e->region == 1 || e->region == 4 ? 2 * e->len : e->len);
+}
+/* a later entry of another file writes over entry i (a patch EPROM loaded over the program, rbff1a) */
+static bool overwritten(const CartLayout *L, int i)
+{
+    const CartLoad *e = &cart_loads[L->first + i];
+    uint32_t a, b, c, d;
+    entry_span(e, &a, &b);
+    int ra = e->region == 4 ? 0 : e->region;
+    for (int k = i + 1; k < L->count; k++) {
+        const CartLoad *x = &cart_loads[L->first + k];
+        if ((x->region == 4 ? 0 : x->region) != ra || (!strcmp(x->file, e->file) && x->crc == e->crc)) continue;
+        entry_span(x, &c, &d);
+        if (c < b && a < d) return true;
+    }
+    return false;
+}
+
+/* all files of the given regions (bit mask) match; at least one file was checked */
+static bool neo_layout_ok(const CartLayout *L, unsigned regions)
+{
+    int checked = 0;
+    for (int i = 0; i < L->count; i++) {
+        const CartLoad *e = &cart_loads[L->first + i];
+        if (!(regions >> e->region & 1)) continue;
+        bool seen = false;                          /* first entry of this file only */
+        for (int j = 0; j < i && !seen; j++)
+            seen = !strcmp(cart_loads[L->first + j].file, e->file) && cart_loads[L->first + j].crc == e->crc;
+        if (seen) continue;
+        bool over = false;                          /* not comparable if part of it was overwritten */
+        for (int j = i; j < L->count && !over; j++)
+            over = !strcmp(cart_loads[L->first + j].file, e->file) && cart_loads[L->first + j].crc == e->crc && overwritten(L, j);
+        if (over) continue;
+        if (!neo_file_ok(L, i)) return false;
+        checked++;
+    }
+    return checked > 0;
+}
+
+/* sets whose P-ROM a MAME set holds encrypted (SMA, kof2002 type, PVC, kof98): the .neo file has it decrypted */
+static const char *neo_by_ngh(uint32_t ngh)
+{
+    static const struct { uint16_t ngh; const char *set; } t[] = {
+        { 0x242, "kof98" }, { 0x250, "mslugx" }, { 0x251, "kof99" }, { 0x253, "garou" }, { 0x256, "mslug3" },
+        { 0x257, "kof2000" }, { 0x265, "kof2002" }, { 0x266, "matrim" }, { 0x268, "mslug5" }, { 0x269, "svc" },
+        { 0x270, "samsho5" }, { 0x271, "kof2003" }, { 0x272, "samsh5sp" },
+    };
+    for (size_t i = 0; i < sizeof t / sizeof *t; i++) if (t[i].ngh == ngh) return t[i].set;
+    return NULL;
+}
+
+static uint32_t rd32le(const uint8_t *p) { return p[0] | p[1] << 8 | p[2] << 16 | (uint32_t)p[3] << 24; }
+
+/* reads the header of a .neo file: sizes P S M V1 V2 C, NGH; name (33 bytes) if name != NULL */
+static bool neo_header(FILE *f, uint32_t sz[6], uint32_t *ngh, char *name)
+{
+    uint8_t h[4096];
+    if (fread(h, 1, sizeof h, f) != sizeof h || memcmp(h, "NEO\1", 4)) return false;
+    for (int k = 0; k < 6; k++) sz[k] = rd32le(h + 4 + 4 * k);
+    *ngh = rd32le(h + 40);
+    if (name) { memcpy(name, h + 44, 33); name[33] = 0; }
+    return sz[0] >= 0x200 && sz[0] <= 0x1000000 && sz[1] <= 0x80000 && sz[2] <= 0x80000 && sz[2] &&
+           sz[3] <= 0x4000000 && sz[4] <= 0x4000000 && sz[5] <= 0x8000000;
+}
+
+static uint8_t *read_part(FILE *f, uint32_t n)
+{
+    uint8_t *d = malloc(n ? n : 1);
+    if (d && n && fread(d, 1, n, f) != n) { free(d); d = NULL; }
+    return d;
+}
+
+static bool neo_load(const char *path, int four_player)
+{
+    FILE *f = plat_fopen(path, "rb");
+    if (!f) { port_log("cart: cannot open %s\n", path); return false; }
+    uint32_t sz[6], ngh; char name[34];
+    if (!neo_header(f, sz, &ngh, name)) { fclose(f); port_log("cart: %s is not a .neo file\n", path); return false; }
+    uint8_t *p = read_part(f, sz[0]), *s = read_part(f, sz[1]), *m = read_part(f, sz[2]);
+    uint8_t *v1 = read_part(f, sz[3]), *v2 = sz[4] ? read_part(f, sz[4]) : NULL, *c = read_part(f, sz[5]);
+    fclose(f);
+    if (!p || !s || !m || !v1 || (sz[4] && !v2) || !c) {
+        free(p); free(s); free(m); free(v1); free(v2); free(c);
+        port_log("cart: %s is too short\n", path); return false;
+    }
+    bool kizuna = ngh == 0x216 && sz[0] == KIZUNA_P_SIZE && mz_crc32(MZ_CRC32_INIT, p, sz[0]) == KIZUNA_NEO_P_CRC;
+    for (uint32_t k = 0; k + 1 < sz[0]; k += 2) { uint8_t t = p[k]; p[k] = p[k + 1]; p[k + 1] = t; }
+    ng->prom = p; ng->prom_size = sz[0];
+    memset(ng->fix, 0, sizeof ng->fix);
+    memcpy(ng->fix, s, sz[1]); ng->fix_size = sz[1] ? sz[1] : 0x20000;
+    free(s);
+    ng->m1 = m; ng->m1_size = sz[2];
+    ng->vroma = v1; ng->vroma_size = sz[3];
+    if (v2) { ng->vromb = v2; ng->vromb_size = sz[4]; } else { ng->vromb = v1; ng->vromb_size = sz[3]; }
+    ng->crom = c; ng->crom_size = sz[5];
+
+    /* the MAME set: P-ROM files first, then C and V among those (sets that differ only there, e.g. kof97k) */
+    const CartLayout *best = NULL, *p_only = NULL;
+    neo_ncache = 0;
+    for (size_t i = 0; i < sizeof cart_layouts / sizeof *cart_layouts && !best; i++) {
+        const CartLayout *L = &cart_layouts[i];
+        if (!neo_layout_ok(L, 1u << 0 | 1u << 4)) continue;
+        if (!p_only) p_only = L;
+        if (neo_layout_ok(L, 1u << 1 | 1u << 2 | 1u << 3)) best = L;
+    }
+    const char *set = best ? best->name : p_only ? p_only->name : neo_by_ngh(ngh);
+    if (kizuna) {
+        char stem[64];
+        cart_kizuna = true;
+        ngl_ftc1b = four_player >= 0 ? four_player != 0 : cart_uses_ftc1b(cart_stem(path, stem));
+        set = ngl_ftc1b ? "kizuna4p" : "kizuna";
+    }
+    if (set) snprintf(cart_set, sizeof cart_set, "%s", set);
+    else {                                          /* unknown (homebrew, hack): the file name */
+        const char *b = strrchr(path, '/'); b = b ? b + 1 : path;
+        const char *b2 = strrchr(b, '\\'); if (b2) b = b2 + 1;
+        snprintf(cart_set, sizeof cart_set, "%.*s", (int)(strlen(b) - 4), b);
+    }
+    port_log("cart: .neo \"%s\", NGH %03x: set %s (%s)\n", name, ngh, cart_set,
+             best ? "all files match" : p_only ? "P-ROM matches" : set ? "by NGH" : "unknown");
+    if (set) cart_prot_load(cart_set, true);
+    if (!header_ok(ng->prom, ng->prom_size)) { port_log("cart: P-ROM without NEO-GEO header\n"); return false; }
+    return cart_finish(".neo file");
 }
 
 /* bank window $200000-$2FFFFF: for P-ROMs > 1 MiB bank n = offset $100000 + n * 1 MiB */
@@ -337,10 +589,11 @@ void cart_set_bank(uint32_t n)
     cart_set_bank_base(0x100000 + (n * 0x100000) % (banked < 0x100000 ? 0x100000 : banked));
 }
 
-/* id for cache paths (like disc_id for CDs): FNV-1a over the P-ROM */
+/* Cache and state identity: the same P-ROM can run on two different boards. */
 uint32_t cart_id(void)
 {
     uint32_t h = 2166136261u;
     for (uint32_t i = 0; i < ng->prom_size; i++) { h ^= ng->prom[i]; h *= 16777619u; }
+    if (ngl_ftc1b) h = (h ^ 1u) * 16777619u;
     return h;
 }
